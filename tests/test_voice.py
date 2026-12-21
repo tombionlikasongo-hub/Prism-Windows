@@ -124,6 +124,7 @@ class SpeechTests(unittest.TestCase):
         self.assertTrue(done.wait(2))
         self.shutdown()
         self.assertEqual([x for k, x in self.events if k == "command"], ["打开抖音"])
+        self.assertEqual(self.events[self.events.index(("command","打开抖音"))-1],("command_source","manual"))
 
     def test_revoke_during_decode_blocks_late_command(self):
         for interrupt in (self.engine.cancel, self.engine.stop,

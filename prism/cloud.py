@@ -1,4 +1,4 @@
-"""Opt-in DeepSeek helpers. Only the current frame and bounded task context are sent."""
+"""Opt-in vision helpers. Only the current frame and bounded task context are sent."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass
 
 from PIL import Image
+
+from . import providers
 
 HOST = "api.deepseek.com"
 VISION = "/chat/completions"
@@ -68,8 +70,13 @@ def intent(text):
 
 
 def _request(key, path, data=None):
+    if isinstance(key, providers.Session):
+        if path != VISION or not isinstance(data, dict):
+            raise ValueError("余额查询仅使用 DeepSeek 的专用密钥。")
+        return providers.complete(key, data)
     if path not in (VISION, BALANCE) or not key:
         raise ValueError("请先保存密钥。")
+    providers.check_key("deepseek", key)
     # Fixed HTTPS host. Do not follow redirects or expose provider error bodies.
     client = http.client.HTTPSConnection(HOST, timeout=22)
     try:
@@ -160,7 +167,7 @@ def locate(key, text, image):
     )
     try:
         answer = json.loads(response["choices"][0]["message"]["content"])
-        if key in json.dumps(answer, ensure_ascii=False):
+        if isinstance(key, str) and key in json.dumps(answer, ensure_ascii=False):
             raise ValueError(INVALID)
     except (TypeError, KeyError, IndexError, json.JSONDecodeError, RecursionError):
         raise ValueError(INVALID) from None
@@ -212,7 +219,7 @@ def _json_call(key, instruction, context, image=None):
     )
     try:
         obj = json.loads(response["choices"][0]["message"]["content"])
-        if not isinstance(obj, dict) or key in json.dumps(obj, ensure_ascii=False):
+        if not isinstance(obj, dict) or (isinstance(key, str) and key in json.dumps(obj, ensure_ascii=False)):
             raise ValueError(INVALID)
         return obj
     except (TypeError, KeyError, IndexError, json.JSONDecodeError, RecursionError):

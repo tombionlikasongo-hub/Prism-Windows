@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import agent, cloud, desktop, models, overlay, preferences
+from . import agent, cloud, desktop, models, overlay, preferences, providers, updates, welcome
 from .actions import Actions, cursor_position, scroll_at
 from .bridge import Bridge
 from .core import Core
@@ -47,14 +47,13 @@ class Controller:
         self.history = preferences.History(self.data)
         self.hud = self.hud_timer = None
         self.target = None
+        self.welcome = None
         self.vision = False
         self.vault = Vault(self.data)
         self.path = self.data / "models"
         self.actions = Actions(self.data)
         self.actions.set_enabled(self.options.remember)
-        self.job = self.popup = self.draft = self.flying = self.advanced = self.task = (
-            None
-        )
+        self.job = self.popup = self.draft = self.flying = self.advanced = self.task = None
         self.voice_epoch = self.key_epoch = 0
         self.wake = self.owner = self.has_models = self.downloading = False
         self.turbo_busy = False
@@ -68,16 +67,16 @@ class Controller:
         self.mcp_tasks = {}
         self.mcp_number = 0
         self.reply = None
-        self.ui = PrismUI(root, self.action)
+        self.ui = PrismUI(root, self.action, compact=self.options.compact)
         self.core = Core(lambda s, k, v: self.events.put(("core", s, (k, v))))
         self.bridge = Bridge(lambda message: self.events.put(("mcp", None, message)))
         self.voice = VoiceEngine(self.path, self._voice_event)
         self.voice_settings()
         self.post("enrolled", self.voice.enrolled)
         self.post("has_key", self.vault.path.is_file())
-        self.hotkeys = desktop.Hotkeys(
-            lambda k, v: self.events.put(("hot", k, v)), self.options
-        )
+        self.hotkeys = desktop.Hotkeys(lambda k, v: self.events.put(("hot", k, v)), self.options)
+        self.root.after(500, lambda: welcome.start(self))
+        self.root.after(2400, lambda: updates.check_daily(self))
         self._models(False)
         self.root.after(18, self._pump)
 
@@ -98,6 +97,10 @@ class Controller:
     def voice_settings(self):
         o = self.options
         self.voice.set_turbo(o.turbo)
+        self.voice.set_language(o.language)
+        self.voice.set_service(o.service)
+        self.post("provider", providers.name(o.provider))
+        self.post("follow", o.follow)
         self.voice.set_device(None if o.device < 0 else o.device)
         self.post("shortcuts", o.talk.replace("+", " + "))
         self.post("reduced", o.reduced)
@@ -110,6 +113,8 @@ class Controller:
         opts.save(self.data)
         old = self.options
         self.options = opts
+        if opts.daily and not old.daily:
+            self.root.after(300, lambda: updates.check_daily(self))
         changed_scope = self.target != target
         self.target = target
         self.actions.set_enabled(opts.remember)
@@ -119,7 +124,13 @@ class Controller:
         if old.practice and not opts.practice:
             self.wake = False
             self.post("wake", False)
-        if old.use_notes != opts.use_notes or old.notes != opts.notes or changed_scope:
+        if (
+            old.use_notes != opts.use_notes
+            or old.notes != opts.notes
+            or old.app_notes != opts.app_notes
+            or changed_scope
+            or (old.provider, old.model) != (opts.provider, opts.model)
+        ):
             self.vision = False
             self.post("vision", False)
         self.post(
@@ -144,9 +155,7 @@ class Controller:
                             bundled=None if download else path,
                         )
                     else:
-                        self.events.put(
-                            ("model", False, "可输入文字，语音模型可从设置下载")
-                        )
+                        self.events.put(("model", False, "可输入文字，语音模型可从设置下载"))
                         return
                 self.events.put(("model", True, "本地语音已就绪"))
             except Exception:
@@ -162,9 +171,7 @@ class Controller:
 
         def install():
             try:
-                models.install_turbo(
-                    self.path, lambda msg: self.events.put(("turbo", None, msg))
-                )
+                models.install_turbo(self.path, lambda msg: self.events.put(("turbo", None, msg)))
                 self.events.put(("turbo", True, "Turbo 已校验，可优先使用"))
             except Exception:
                 self.events.put(("turbo", False, "下载或校验失败，基础模型仍可用。"))
@@ -193,9 +200,7 @@ class Controller:
                     self.turbo_status = str(value)
                     if kind is not None:
                         self.turbo_busy = False
-                        if kind and not (
-                            self.advanced or self.job or self.ui.state["listening"]
-                        ):
+                        if kind and not (self.advanced or self.job or self.ui.state["listening"]):
                             self._restart()
                 elif origin == "ui":
                     self.post(kind, value)
@@ -231,11 +236,13 @@ class Controller:
             return
         if self.job or self.advanced or self.external:
             return
+        if self.welcome and kind not in ("ready", "turbo_active", "enrolled", "error"):
+            return
         if kind == "turbo_active":
             if not self.turbo_busy:
-                self.turbo_status = (
-                    "当前使用 Whisper Turbo" if value else "当前使用 Whisper Base"
-                )
+                self.turbo_status = "当前使用 Whisper Turbo" if value else "当前使用 Whisper Base"
+        elif kind == "command_source":
+            self.held = value == "manual"
         elif kind == "command":
             was_held = self.held
             self.held = False
@@ -254,7 +261,9 @@ class Controller:
             if (
                 kind == "error"
                 or kind == "status"
-                and str(value).startswith(("未收到", "音频中断", "声纹已"))
+                and str(value).startswith(
+                    ("等待", "未收到", "音频中断", "声纹已", "语音太短", "收音超时")
+                )
             ):
                 self.held = False
             self.post(kind, value)
@@ -279,14 +288,17 @@ class Controller:
             if not self.job and not self.external:
                 self.voice.set_busy(False)
 
-    def _speak(self, text):
+    def _speak(self, text, settings=None):
+        from . import narrator
+
+        selected = settings or self.options
         self._quiet()
         self.voice.set_busy(True)
         stop = self.narration = threading.Event()
 
         def read():
             try:
-                preferences.narrate(text, self.options, stop)
+                narrator.speak(self.data, text, selected, stop)
             except Exception:
                 pass
             finally:
@@ -326,11 +338,7 @@ class Controller:
             return
         if kind in ("escape", "stop"):
             if kind == "escape" and not (
-                self.job
-                or self.ui.state["listening"]
-                or self.draft
-                or self.external
-                or self.narration
+                self.job or self.ui.state["listening"] or self.draft or self.external or self.narration
             ):
                 self._invalidate()
                 return
@@ -341,12 +349,12 @@ class Controller:
             return
         if kind == "hotkey_error":
             if value:
-                self.options = replace(
-                    self.options, talk=value.talk, panel=value.panel, stop=value.stop
-                )
+                self.options = replace(self.options, talk=value.talk, panel=value.panel, stop=value.stop)
                 self.options.save(self.data)
                 self.post("shortcuts", value.talk.replace("+", " + "))
             self.post("error", "快捷键已被占用，请检查更多设置。")
+            return
+        if self.welcome:
             return
         if self.advanced:
             if kind == "turbo":
@@ -413,12 +421,15 @@ class Controller:
             self.post("vision", False)
             self.post("balance", "")
             self.post("has_key", kind == "save_key")
-            self.post(
-                "result", "已在本机加密保存" if kind == "save_key" else "已删除本机密钥"
-            )
+            self.post("result", "已在本机加密保存" if kind == "save_key" else "已删除本机密钥")
         elif kind == "vision":
-            if value and not self.vault.path.is_file():
-                self.post("error", "请先保存自己的 DeepSeek API 密钥。")
+            if value and not providers.ready(self.data, self.options.provider):
+                if self.options.provider == "chatgpt":
+                    self.post("error", "请先安装可验证签名的官方 codex.exe 并登录 ChatGPT。")
+                else:
+                    self.post(
+                        "error", f"请先保存自己的 {providers.name(self.options.provider)} API 密钥。"
+                    )
                 return
             self.vision = bool(value)
             self.post("vision", self.vision)
@@ -450,6 +461,7 @@ class Controller:
         if (
             self.job
             or self.balance_query
+            or self.options.provider != "deepseek"
             or not self.options.automatic_balance
             or not self.vault.path.is_file()
             or time.monotonic() - self.last_balance < 60
@@ -460,11 +472,7 @@ class Controller:
 
         def check():
             try:
-                value = (
-                    cloud.balance(self.vault.read())
-                    if self.balance_query is query
-                    else ""
-                )
+                value = cloud.balance(self.vault.read()) if self.balance_query is query else ""
             except Exception:
                 value = ""
             self.events.put(("balance", query, value))
@@ -502,9 +510,7 @@ class Controller:
                 and not self.popup
                 and not self.flying
             ):
-                self.hud = overlay.Progress(
-                    self.root, label, self.stop, self.options.reduced
-                )
+                self.hud = overlay.Progress(self.root, label, self.stop, self.options.reduced)
 
         # Skip paint if the local step has already finished.
         self.hud_timer = self.root.after(140, show)
@@ -535,12 +541,7 @@ class Controller:
                 result.append(ok)
                 done.set()
 
-            listen = (
-                not manual
-                and self.options.confirm_voice
-                and self.has_models
-                and not self.owner
-            )
+            listen = not manual and self.options.confirm_voice and self.has_models and not self.owner
             seconds = 25 if manual else self.options.countdown
             self.popup = prompt = overlay.Approval(
                 self.root, title, summary, crop, manual, seconds, resolved, listen
@@ -564,7 +565,13 @@ class Controller:
                 done.set()
 
             self.flying = overlay.fly(
-                self.root, step, landed, self.options.reduced, guide
+                self.root,
+                step,
+                landed,
+                self.options.reduced,
+                guide,
+                self.options.flight_speed,
+                len(self.task.steps) if self.task else 1,
             )
         elif kind == "pcm":
             self.finish(ticket, "status", "就绪")
@@ -620,23 +627,15 @@ class Controller:
             if task.task_id:
                 record = self.mcp_tasks[task.task_id]
                 record.update(
-                    state="stopped"
-                    if stopped
-                    else "error"
-                    if kind == "error"
-                    else "done",
-                    result=str(message)[:500]
-                    if not isinstance(message, dict)
-                    else "已取图",
+                    state="stopped" if stopped else "error" if kind == "error" else "done",
+                    result=str(message)[:500] if not isinstance(message, dict) else "已取图",
                 )
             if self.reply:
                 result, done = self.reply
                 if not done.is_set():
                     if kind == "result" and not stopped:
                         result.update(
-                            message
-                            if isinstance(message, dict)
-                            else {"answer": str(message)[:1600]}
+                            message if isinstance(message, dict) else {"answer": str(message)[:1600]}
                         )
                     else:
                         result["error"] = "未获允许或请求已取消。"
@@ -688,6 +687,7 @@ class Controller:
             self.job
             or self.external
             or self.advanced
+            or self.welcome
             or not desktop.unlocked()
             or not isinstance(text, str)
             or not text.strip()
@@ -695,9 +695,7 @@ class Controller:
             return None
         text = text.strip()
         if request is None and not agent.can_plan(text, self.actions, self.vision):
-            self.post(
-                "error", "无法安全解析整条指令。请明确目标，或按需在设置中启用看屏。"
-            )
+            self.post("error", "无法安全解析整条指令。请明确目标，或按需在设置中启用看屏。")
             return None
         draft = self.draft
         plan = (
@@ -706,9 +704,7 @@ class Controller:
             else self.actions.plan(text)
         )
         ticket = self._begin("正在处理")
-        self.task = task = Task(
-            self, ticket, text, mode or self.options.mode, source, request
-        )
+        self.task = task = Task(self, ticket, text, mode or self.options.mode, source, request)
         instant = plan and plan.kind in LAUNCH and source != "mcp" and not self.target
         if instant:
             self._work(ticket, "result", task.run)
@@ -735,6 +731,7 @@ class Controller:
         if (
             self.job
             or self.advanced
+            or self.welcome
             or self.ui.confirm
             or self.ui.page == "settings"
             or not self.core.session
@@ -763,9 +760,7 @@ class Controller:
             self.core_held = self.external = False
             if len(value) > 32000 * CORE_MAX_SECONDS:
                 self.stop()
-                self.post(
-                    "error", f"请在 {CORE_MAX_SECONDS} 秒内说完，已取消过长音频。"
-                )
+                self.post("error", f"请在 {CORE_MAX_SECONDS} 秒内说完，已取消过长音频。")
                 return
             ticket = self._begin("机芯语音识别中")
             self._work(ticket, "pcm", lambda: self.voice.transcribe_pcm(value))
@@ -780,9 +775,7 @@ class Controller:
             if turn == "系统音量":
                 desktop.volume(direction)
             elif (
-                turn == "滚动页面"
-                and self.options.mode == "drive"
-                and desktop.safe_context(self.target)
+                turn == "滚动页面" and self.options.mode == "drive" and desktop.safe_context(self.target)
             ):
                 pt = cursor_position()
                 if desktop.contains_path(self.target, *pt):
@@ -800,11 +793,7 @@ class Controller:
             return
         waiting = False
         try:
-            if (
-                not self.bridge.active
-                or listener is not self.bridge.listener
-                or not desktop.unlocked()
-            ):
+            if not self.bridge.active or listener is not self.bridge.listener or not desktop.unlocked():
                 raise ValueError("连接已关闭。")
             op = name.removeprefix("freefall_")
             if op == "stop":
@@ -815,13 +804,12 @@ class Controller:
                 response["tasks"] = list(self.mcp_tasks.values())[-32:]
                 return
             if op == "task_status":
-                response.update(
-                    self.mcp_tasks.get(args["id"], {"error": "任务不存在。"})
-                )
+                response.update(self.mcp_tasks.get(args["id"], {"error": "任务不存在。"}))
                 return
             if (
                 self.job
                 or self.advanced
+                or self.welcome
                 or self.ui.confirm
                 or self.ui.page == "settings"
                 or self.ui.state["listening"]

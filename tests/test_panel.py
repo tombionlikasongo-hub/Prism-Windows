@@ -26,6 +26,8 @@ class PanelTests(unittest.TestCase):
         for target, value in [
             ("tkinter.Toplevel.deiconify", None),
             ("tkinter.Toplevel.lift", None),
+            ("prism.updates.login_enabled", False),
+            ("prism.panel.desktop.process", "example.exe"),
             ("prism.panel.desktop.windows", {"测试窗口": (7, 8)}),
             ("prism.panel.core.ports", ["COM4"]),
             ("prism.panel.list_inputs", [(3, "模拟输入")]),
@@ -41,6 +43,9 @@ class PanelTests(unittest.TestCase):
             )
         )
         host = self.host = Mock()
+        import tempfile
+        from pathlib import Path
+        host.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
         host.root = self.root
         host.options = Options()
         host.turbo_status = "模拟"
@@ -56,7 +61,7 @@ class PanelTests(unittest.TestCase):
 
     def test_navigation_and_scroll(self):
         a = self.panel
-        self.assertEqual(len(a.nav), 7)
+        self.assertEqual(len(a.nav), 9)
         for title, button in a.nav.items():
             button.invoke()
             self.root.update_idletasks()

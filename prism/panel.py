@@ -10,7 +10,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from . import core, desktop, preferences
+from . import about, core, desktop, preferences, provider_ui
 from .ui import _work_area
 from .voice import list_inputs
 
@@ -47,7 +47,9 @@ class Advanced:
         self.status = tk.StringVar(master=w, value="设置更改后，请点击保存。")
         o = host.options
         self.vars = {
-            k: tk.StringVar(master=w, value=str(v)) if type(v) != bool else tk.BooleanVar(master=w, value=v)
+            k: tk.StringVar(master=w, value=str(v))
+            if type(v) != bool
+            else tk.BooleanVar(master=w, value=v)
             for k, v in vars(o).items()
         }
         footer = tk.Frame(w, bg=BG, padx=15, pady=12)
@@ -96,10 +98,13 @@ class Advanced:
             ("任务记录", self.history),
             ("Prism Core", self.hardware),
             ("MCP 接入", self.integration),
+            ("模型与服务", lambda p: provider_ui.build(self, p)),
+            ("关于与更新", lambda p: about.build(self, p)),
         ]
         for title, fn in sections:
             b = self.button(nav, title, lambda t=title: self.show(t), BG)
-            b.pack(fill="x", pady=2)
+            b.configure(pady=max(1, round(self.units * 3)))
+            b.pack(fill="x", pady=1)
             self.nav[title] = b
             page = tk.Frame(self.content, bg=PANE)
             self.pages[title] = page
@@ -119,7 +124,9 @@ class Advanced:
         for page in self.pages.values():
             for widget in page.winfo_children():
                 if isinstance(widget, (tk.Label, tk.Checkbutton)):
-                    widget.configure(wraplength=available - (36 if isinstance(widget, tk.Checkbutton) else 0))
+                    widget.configure(
+                        wraplength=available - (36 if isinstance(widget, tk.Checkbutton) else 0)
+                    )
 
     def _region(self, e):
         self.scroller.configure(scrollregion=(0, 0, e.width, e.height + 10))
@@ -275,6 +282,12 @@ class Advanced:
             anchor="w", pady=6
         )
         self.note(p, "从 GitHub 下载约 564 MB，安装时请预留 1.7 GB。未安装时使用随包提供的 Base。")
+        self.combo(p, "识别语言", self.vars["language"], ("zh", "en", "auto"))
+        self.note(p, "zh 为中文，en 为英文，auto 自动判断。唤醒和确认始终使用中文。")
+        self.check(p, "将完整指令音频交给独立的本机 Whisper 服务", "service")
+        self.note(
+            p, "仅在你已配置并信任 127.0.0.1:8178 的本机服务时启用。服务不可用时回退到内置模型。", WARN
+        )
         items = list_inputs()
         self.devices = {"系统默认": -1, **{f"{i}  {name}": i for i, name in items}}
         selected = self.host.options.device
@@ -282,13 +295,50 @@ class Advanced:
             self.devices[f"{selected}  暂不可用，请重新选择"] = selected
         self.device.set(next(k for k, v in self.devices.items() if v == selected))
         self.combo(p, "麦克风", self.device, self.devices)
-        self.check(p, "任务结束后使用 Windows 本机声音播报结果", "speak")
+        self.check(p, "任务结束后朗读结果，默认使用 Windows 本机声音", "speak")
         self.voice.set(self.host.options.voice_name or "系统默认")
         self.voices_box = self.combo(p, "声音", self.voice, ["系统默认"])
         self.combo(p, "语速", self.vars["rate"], map(str, range(-5, 6)))
         self.note(p, "播报期间暂停唤醒，避免扬声器触发下一条指令。按 Esc 可中止播报。")
 
+        from .narrator import VOICES
+
+        self.check(p, "改用 OpenAI 云端朗读，使用单独保存的 OpenAI 密钥", "openai_tts")
+        self.note(
+            p,
+            "开启后会把过滤后的结果文字发给 OpenAI，可能含个人信息并产生费用。合成声音由 AI 生成。",
+            WARN,
+        )
+        self.combo(p, "云端声音", self.vars["remote_voice"], VOICES)
+
+        def preview():
+            from dataclasses import replace
+
+            try:
+                temp = replace(
+                    self.host.options,
+                    speak=True,
+                    rate=int(self.vars["rate"].get()),
+                    openai_tts=self.vars["openai_tts"].get(),
+                    remote_voice=self.vars["remote_voice"].get(),
+                    voice_name="" if self.voice.get() == "系统默认" else self.voice.get(),
+                )
+                self.host._speak("你好，我是棱镜。准备好为你打开网页。", temp)
+            except ValueError:
+                self.status.set("请确认朗读设置。")
+
+        row = self.row(p)
+        self.button(row, "试听回复", preview).pack(side="left")
+        self.button(row, "停止试听", self.host._quiet).pack(side="right")
+
     def controls(self, p):
+        self.check(p, "启动时收起为顶部迷你窗口", "compact")
+        self.check(p, "空闲时让迷你窗口跟随鼠标", "follow")
+        self.combo(p, "操作速度", self.vars["pace"], ["稳妥", "正常", "快"])
+        self.combo(p, "指针速度", self.vars["flight_speed"], ["慢", "正常", "快"])
+        self.check(p, "操作时显示目标光环、箭头和步骤编号", "marks")
+        self.note(p, "指引模式始终标出目标。操作前移除标注，不会叠加到下一次看屏。")
+
         for name, key in [("按住说话", "talk"), ("展开或收起", "panel"), ("紧急停止", "stop")]:
             self.entry(p, name, key)
         self.note(
@@ -351,6 +401,61 @@ class Advanced:
         self.notes.insert("1.0", self.host.options.notes)
         self.notes.pack(fill="x", pady=4)
         self.note(p, "最多 360 字，使用当前 Windows 用户加密保存。不要写入密钥、证件号码或账户信息。")
+
+        self.app_notes = preferences.checked_notes(self.host.options.app_notes)
+        self.label(p, "应用专属指令", AQUA).pack(anchor="w", pady=6)
+        apps = set(self.app_notes)
+        for item in self.windows.values():
+            if item:
+                try:
+                    name = desktop.process(item[1]).lower()
+                    if name.endswith(".exe"):
+                        apps.add(name)
+                except (OSError, AttributeError):
+                    pass
+        self.app_name = tk.StringVar(master=self.win, value=next(iter(sorted(apps)), ""))
+        box = self.combo(p, "前台应用", self.app_name, sorted(apps))
+        self.app_text = tk.Text(
+            p,
+            font=self.font,
+            height=3,
+            wrap="word",
+            bg=BG,
+            fg=TEXT,
+            insertbackground=AQUA,
+            bd=8,
+            relief="flat",
+        )
+        self.app_text.pack(fill="x")
+
+        def select(event=None):
+            self.app_text.delete("1.0", "end")
+            self.app_text.insert("1.0", self.app_notes.get(self.app_name.get(), ""))
+
+        box.bind("<<ComboboxSelected>>", select)
+        select()
+        buttons = self.row(p)
+        self.button(buttons, "保留此条", self.keep_rule).pack(side="left")
+        self.button(buttons, "移除此条", lambda: self.keep_rule(True)).pack(side="right")
+        self.note(p, "仅在允许附加偏好且该程序位于前台时发送。修改后点保留此条，再保存并返回。")
+
+    def keep_rule(self, remove=False):
+        name = self.app_name.get()
+        if not name:
+            return
+        values = self.app_notes.copy()
+        if remove:
+            values.pop(name, None)
+            self.app_text.delete("1.0", "end")
+        else:
+            values[name] = self.app_text.get("1.0", "end").strip()
+        try:
+            raw = json.dumps(values, ensure_ascii=False)
+            self.app_notes = preferences.checked_notes(raw)
+            self.vars["app_notes"].set(raw)
+            self.status.set("已更新应用偏好，请保存并返回。")
+        except ValueError as error:
+            self.status.set(str(error))
 
     def reload_memory(self):
         self.entries = self.host.actions.entries()
@@ -463,7 +568,9 @@ class Advanced:
             self.port.set(values[0] if len(values) == 1 else "")
         if hasattr(self, "plug"):
             self._device_state()
-            self.status.set("选择串口后点击连接。" if values else "未检测到开发板，请检查 USB 连接后刷新。")
+            self.status.set(
+                "选择串口后点击连接。" if values else "未检测到开发板，请检查 USB 连接后刷新。"
+            )
 
     def connect(self):
         try:
@@ -554,7 +661,9 @@ class Advanced:
 
     def save(self):
         try:
-            data = {name: type(old)(self.vars[name].get()) for name, old in vars(self.host.options).items()}
+            data = {
+                name: type(old)(self.vars[name].get()) for name, old in vars(self.host.options).items()
+            }
             data.update(
                 mode=next(k for k, v in MODES.items() if v == self.modevar.get()),
                 device=self.devices.get(self.device.get(), -1),
@@ -578,6 +687,7 @@ class Advanced:
         for timer in (self.pulse, self._timer):
             if timer:
                 self.win.after_cancel(timer)
+        self.host._quiet()
         self.win.destroy()
         self.host.advanced = None
         self.host.ui.restore_after_capture()

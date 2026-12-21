@@ -27,7 +27,7 @@ def curve(start, end, t):
     return ax + (bx - ax) * e, max(18, ay + (by - ay) * e - 4 * lift * e * (1 - e))
 
 
-def fly(root, step, done, reduced=False, guide=False):
+def fly(root, step, done, reduced=False, guide=False, speed="正常", number=1):
     """A click-through guide. It is removed before rechecking the target image."""
     if step.x is None or step.y is None:
         done()
@@ -52,13 +52,12 @@ def fly(root, step, done, reduced=False, guide=False):
         u.GetParent.restype = ctypes.c_void_p
         hwnd = ctypes.c_void_p(u.GetParent(ctypes.c_void_p(window.winfo_id())))
         if hwnd:
-            u.SetWindowLongW(
-                hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x20 | 0x80
-            )
+            u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x20 | 0x80)
     window.deiconify()
     began = time.monotonic()
     travel = 0 if reduced else min(0.38, 0.1 + math.dist(start, end) / 7400)
-    duration = travel + (1.5 if guide else 0.085)
+    travel *= {"慢": 1.8, "正常": 1, "快": 0.6}.get(speed, 1)
+    duration = travel + (1.65 if guide else 0.13)
 
     def tick():
         if not window.winfo_exists():
@@ -90,14 +89,26 @@ def fly(root, step, done, reduced=False, guide=False):
             canvas.create_oval(x - r, y - r, x + r, y + r, outline=CYAN, width=3)
             canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill="#ffffff", outline="")
             if step.x2 is not None and step.y2 is not None:
-                canvas.create_line(
-                    x, y, step.x2, step.y2, arrow="last", fill=CYAN, width=3
-                )
+                canvas.create_line(x, y, step.x2, step.y2, arrow="last", fill=CYAN, width=3)
+            tx = (x + 29) if x + 50 < width else x - 29
+            ty = y - 24 if y > 45 else y + 24
+            canvas.create_oval(tx - 11, ty - 11, tx + 11, ty + 11, fill="#166ee8", outline=CYAN)
+            canvas.create_text(
+                tx, ty, text=str(number), fill=INK, font=("Microsoft YaHei UI", -12, "bold")
+            )
             if guide:
+                canvas.create_rectangle(x - 32, y - 25, x + 32, y + 25, outline=CYAN, width=1)
                 px = max(143, min(width - 143, x))
                 py = y - 55 if y > 100 else y + 55
-                canvas.create_rectangle(
-                    px - 139, py - 18, px + 139, py + 18, fill=BG, outline=""
+                canvas.create_rectangle(px - 139, py - 18, px + 139, py + 18, fill=BG, outline="")
+                canvas.create_line(
+                    px,
+                    py + (18 if y > py else -18),
+                    x,
+                    y + (20 if y < py else -20),
+                    arrow="last",
+                    fill=CYAN,
+                    width=2,
                 )
                 canvas.create_text(
                     px,
@@ -113,9 +124,7 @@ def fly(root, step, done, reduced=False, guide=False):
 
 
 class Approval:
-    def __init__(
-        self, root, title, summary, preview, manual, seconds, callback, can_listen=False
-    ):
+    def __init__(self, root, title, summary, preview, manual, seconds, callback, can_listen=False):
         self.callback = callback
         self.manual = manual
         self.listening = False
@@ -142,7 +151,29 @@ class Approval:
             return line
 
         label(title, 15, INK)
-        label(summary[:260], 11, "#c7deff")
+        # Show the complete task and disclosure while keeping buttons on-screen.
+        if len(summary) <= 115 and summary.count("\n") <= 2:
+            label(summary, 11, "#c7deff")
+        else:
+            body = tk.Frame(w, bg=BG)
+            body.pack(fill="x", pady=5)
+            bar = tk.Scrollbar(body)
+            bar.pack(side="right", fill="y")
+            full = tk.Text(
+                body,
+                width=40,
+                height=5,
+                wrap="char",
+                bg=BG,
+                fg="#c7deff",
+                relief="flat",
+                font=("Microsoft YaHei UI", -15),
+                yscrollcommand=bar.set,
+            )
+            full.insert("end", summary)
+            full.configure(state="disabled")
+            full.pack(side="left", expand=True, fill="x")
+            bar.configure(command=full.yview)
         if preview is not None:
             crop = preview.copy()
             d = ImageDraw.Draw(crop)
@@ -175,9 +206,7 @@ class Approval:
                 takefocus=False,
             )
             button.pack(side="right" if ok else "left")
-            button.bind(
-                "<ButtonPress-1>", lambda event, b=button: setattr(self, "pressed", b)
-            )
+            button.bind("<ButtonPress-1>", lambda event, b=button: setattr(self, "pressed", b))
 
             def release(event, b=button, answer=ok):
                 if (
@@ -228,18 +257,14 @@ class Approval:
             for i, q in enumerate([0.18, 0.54, 0.85, 1, 0.6, 0.45, 0.2]):
                 x = 60 + 6 * i
                 h = 2 + 11 * q * self.level
-                c.create_line(
-                    x, 23 - h, x, 23 + h, width=3, fill=CYAN, capstyle=tk.ROUND
-                )
+                c.create_line(x, 23 - h, x, 23 + h, width=3, fill=CYAN, capstyle=tk.ROUND)
         c.create_text(
             110 if self.listening else 55,
             23,
             anchor="w",
             font=("Microsoft YaHei UI", 10),
             fill=CYAN,
-            text="正在听，请说「执行」或「取消」"
-            if self.listening
-            else "请手动点击确认，超时自动取消",
+            text="正在听，请说「执行」或「取消」" if self.listening else "请手动点击确认，超时自动取消",
         )
         self.window.after(35 if self.listening else 100, self.tick)
 
@@ -281,9 +306,7 @@ class Progress:
         width, height = round(360 * scale), round(52 * scale)
         c = tk.Canvas(w, width=width, height=height, highlightthickness=0, bg=KEY)
         c.pack()
-        w.geometry(
-            f"{width}x{height}+{max(0, (root.winfo_screenwidth() - width) // 2)}+7"
-        )
+        w.geometry(f"{width}x{height}+{max(0, (root.winfo_screenwidth() - width) // 2)}+7")
         c.create_line(
             height / 2,
             height / 2,
@@ -315,16 +338,12 @@ class Progress:
             u.GetParent.restype = ctypes.c_void_p
             hwnd = ctypes.c_void_p(u.GetParent(ctypes.c_void_p(w.winfo_id())))
             if hwnd:
-                u.SetWindowLongW(
-                    hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x80
-                )
+                u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x80)
         mark = c.create_image(42 * scale, height / 2)
         start = time.monotonic()
 
         def tick():
-            image = _badge(
-                0.84 * scale, t=time.monotonic() - start, mode="busy", reduced=reduced
-            )
+            image = _badge(0.84 * scale, t=time.monotonic() - start, mode="busy", reduced=reduced)
             self.face = ImageTk.PhotoImage(image, master=w)
             c.itemconfig(mark, image=self.face)
             if not reduced:

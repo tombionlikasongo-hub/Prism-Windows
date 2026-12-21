@@ -11,7 +11,7 @@ import time
 
 from PIL import ImageChops, ImageStat
 
-from . import agent, desktop
+from . import agent, desktop, providers, preferences
 from .actions import cursor_position
 
 LAUNCH = {"app", "site", "folder", "document"}
@@ -152,9 +152,7 @@ class Task:
         elif step.kind == "key":
             description = "按键 · " + step.value
         elif step.kind == "drag":
-            description = (
-                f"{step.label}   ({step.x}, {step.y}) → ({step.x2}, {step.y2})"
-            )
+            description = f"{step.label}   ({step.x}, {step.y}) → ({step.x2}, {step.y2})"
         else:
             description = step.label
         summary = WORDS[step.kind]
@@ -164,9 +162,7 @@ class Task:
             summary += f" × {step.count}"
         self.steps.append(summary)
         if self.preview:
-            self.status(
-                ("指引" if self.mode == "guide" else "预演") + " · " + description
-            )
+            self.status(("指引" if self.mode == "guide" else "预演") + " · " + description)
             if step.x is not None:
                 self.ui_request("flight", (step, True))
             return True
@@ -189,39 +185,29 @@ class Task:
             x, y = (step.x, step.y) if step.x is not None else pointer
             if not desktop.contains_path(self.target, x, y, step.x2, step.y2):
                 return False
-            if step.x is not None and not self.options.reduced:
+            if step.x is not None and not self.options.reduced and self.options.marks:
                 if not self.ui_request("flight", (step, False)):
                     return False
                 if math.dist(pointer, cursor_position()) > self.options.tolerance:
                     return False
         if risk != "none":
-            crop = (
-                self.patch(frame, step.x, step.y)
-                if frame is not None and step.x is not None
-                else None
-            )
+            crop = self.patch(frame, step.x, step.y) if frame is not None and step.x is not None else None
             # Include the original instruction, even if the suggested label looks harmless.
             message = (
                 description
                 if step.kind == "type" or self.text == description
                 else f"{self.text[:135]}\n本步   {description[:112]}"
             )
-            if not self.ui_request(
-                "approval", ("确认本次操作", message, crop, risk == "manual")
-            ):
+            if not self.ui_request("approval", ("确认本次操作", message, crop, risk == "manual")):
                 return False
             if self.ticket.wait(0.16):
                 return False
         if opening:
             self.show_progress(self.label)
             return self.within() and self.target is None
-        if not desktop.safe_context(self.target) or not desktop.fingerprint_matches(
-            identity
-        ):
+        if not desktop.safe_context(self.target) or not desktop.fingerprint_matches(identity):
             return False
-        if step.x is not None and not desktop.contains_path(
-            self.target, step.x, step.y, step.x2, step.y2
-        ):
+        if step.x is not None and not desktop.contains_path(self.target, step.x, step.y, step.x2, step.y2):
             return False
         if (
             step.kind == "scroll"
@@ -247,14 +233,32 @@ class Task:
             return False
         return self.within()
 
+    def current_notes(self):
+        if not self.options.use_notes or self.source == "mcp":
+            return ""
+        rules = preferences.checked_notes(self.options.app_notes)
+        extra = ""
+        if rules and self.frame_identity and desktop.fingerprint_matches(self.frame_identity):
+            name = desktop.process(self.frame_identity[0][1]).lower()
+            extra = rules.get(name, "")
+        return "\n".join(filter(None, (self.options.notes, extra)))
+
     def run(self):
+        client = (
+            providers.session(self.vault.path.parent, self.options.provider, self.options.model)
+            if self.vision
+            else None
+        )
         self.started = True
         if self.source == "mcp":
             prompt = self.text
             if self.request and self.request[0] == "observe":
                 prompt = "将当前所选范围的一张截图交给已连接的 MCP 客户端。"
             elif self.vision:
-                prompt += "\n本次任务如需看屏，将发送指令和必要画面给 DeepSeek。"
+                prompt = (
+                    f"如需看屏，将发送指令和必要画面给 {providers.name(self.options.provider)}。\n"
+                    + self.text
+                )
             if not self.ui_request("approval", ("MCP · 本机请求", prompt, None, True)):
                 raise ValueError("已拒绝外部请求。")
             if self.ticket.wait(0.18):
@@ -277,27 +281,21 @@ class Task:
 
             if not self.vision or not agent.can_plan(self.text, self.actions, True):
                 raise ValueError("请检查问题和看屏设置。")
-            proposal = cloud.propose(
-                self.vault.read(), self.text, self.capture(), [], ""
-            )
+            proposal = cloud.propose(client(), self.text, self.capture(), [], "")
             if proposal.kind != "answer":
                 raise ValueError("仅支持查看，不允许控制。")
             return proposal.label
-        notes = (
-            self.options.notes
-            if self.options.use_notes and self.source != "mcp"
-            else ""
-        )
         runner = agent.Runner(
             self.actions,
             capture=self.capture,
             authorize=self.authorize,
             status=self.status,
             cancelled=self.ticket,
-            key=self.vault.read if self.vision else None,
+            key=client,
             scope=self.within,
             bound=self.target is not None,
-            preferences=notes,
+            preferences=self.current_notes,
+            pace=self.options.pace,
         )
         if self.request and self.request[0] == "steps":
             result = runner.run_steps(self.request[1], dry_run=self.preview)

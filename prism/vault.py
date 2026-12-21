@@ -16,7 +16,15 @@ def _transform(raw: bytes, encrypt: bool) -> bytes:
     crypt = C.WinDLL("crypt32", use_last_error=True)
     kernel = C.WinDLL("kernel32", use_last_error=True)
     fn = crypt.CryptProtectData if encrypt else crypt.CryptUnprotectData
-    fn.argtypes = [C.POINTER(Blob), C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, W.DWORD, C.POINTER(Blob)]
+    fn.argtypes = [
+        C.POINTER(Blob),
+        C.c_void_p,
+        C.c_void_p,
+        C.c_void_p,
+        C.c_void_p,
+        W.DWORD,
+        C.POINTER(Blob),
+    ]
     fn.restype = W.BOOL
     kernel.LocalFree.argtypes = [C.c_void_p]
     kernel.LocalFree.restype = C.c_void_p
@@ -55,7 +63,9 @@ class Vault:
             or any(not 33 <= ord(c) <= 126 for c in value)
         ):
             raise ValueError("请检查 DeepSeek API 密钥格式。")
-        return value
+        from .providers import check_key
+
+        return check_key("deepseek", value)
 
     def save(self, value):
         import tempfile

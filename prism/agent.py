@@ -318,7 +318,8 @@ class Runner:
         status: Callable[[str], None],
         cancelled: Event,
         key: str | Callable[[], str] | None = None,
-        preferences: str = "",
+        preferences: str | Callable[[], str] = "",
+        pace: str = "正常",
         scope: Callable[[], bool] = lambda: True,
         bound: bool = False,
         max_steps: int = 12,
@@ -330,7 +331,8 @@ class Runner:
         self.status = status
         self.cancelled = cancelled
         self.key = key
-        self.preferences = preferences if preferences and not _blocked(preferences) else ""
+        self.preferences = preferences
+        self.delay = {"稳妥": 1.8, "正常": 1.0, "快": 0.62}.get(pace, 1.0)
         self.scope = scope
         self.bound = bound
         self.max_steps = min(max(1, int(max_steps)), 24)
@@ -472,7 +474,10 @@ class Runner:
             self.status("正在查看当前画面")
             key = self._credential()
             frame = self._frame()
-            proposal = cloud.propose(key, task, frame, self.history, self.preferences)
+            notes = self.preferences() if callable(self.preferences) else self.preferences
+            proposal = cloud.propose(
+                key, task, frame, self.history, notes if notes and not _blocked(notes) else ""
+            )
             self._check()
             if proposal.kind == "blocked" or proposal.risk == "blocked" or _blocked(proposal.label):
                 raise ValueError("目标有风险或未能识别，已停止。")
@@ -499,7 +504,10 @@ class Runner:
                     if abs(old.x - step.x) <= 10 and abs(old.y - step.y) <= 10:
                         raise _Stop("已操作过该目标，已阻止重复点击。")
                 elif (
-                    old.kind == step.kind and old.value == step.value and old.x == step.x and old.y == step.y
+                    old.kind == step.kind
+                    and old.value == step.value
+                    and old.x == step.x
+                    and old.y == step.y
                 ):
                     raise _Stop("已阻止重复步骤。")
             previous.append(step)
@@ -516,7 +524,7 @@ class Runner:
             )
             if self.dry_run or proposal.done or direct:
                 return result
-            self._wait(0.32)
+            self._wait(0.32 * self.delay)
 
     def run(self, text: str, dry_run: bool = False) -> str:
         try:
@@ -537,7 +545,7 @@ class Runner:
                     break
                 if i + 1 < len(tasks):
                     opening = local is None or local.kind in _OPEN
-                    self._wait(0.72 if opening else 0.12)
+                    self._wait((0.72 if opening else 0.12) * self.delay)
             if self.dry_run:
                 return f"预演完成 · {self.used} 步，未执行"
             return result if self.used <= 1 else f"完成 {self.used} 步 · {result}"

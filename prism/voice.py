@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import transcription
 from .models import turbo_ready
 
 RATE = 16000
@@ -41,6 +42,15 @@ def command_text(text: str, wake: bool) -> str:
     """Filter Whisper output. KWS alone never authorizes a command."""
     text = text.strip(_PUNCT)
     if not text or len(text) > 256 or not text.isprintable():
+        return ""
+    # Whisper occasionally repeats a short English sentence to the token
+    # limit. Collapse only exact repetitions plus a final matching prefix.
+    sentences = re.split(r"[.!?]\s+", text)
+    if (len(sentences) >= 2 and sentences[0].isascii() and len(sentences[0]) > 2
+            and all(part == sentences[0] for part in sentences[1:-1])
+            and sentences[0].startswith(sentences[-1])):
+        text = sentences[0]
+    if text.casefold() in {"execute", "approve", "confirm", "yes", "ok", "proceed", "never mind"}:
         return ""
     prefix = _PREFIX.match(text)
     if wake and not prefix:
@@ -110,6 +120,15 @@ class SpeechModels:
         self.turbo_active = False
         self._selection = None
         self._base = None
+        self._answer = None
+        self.language = "zh"
+
+    def set_language(self, language):
+        if language not in transcription.LANGUAGES:
+            raise ValueError("识别语言无效")
+        if self.language != language:
+            self.asr = self._base = self._selection = None
+            self.language = language
 
     def _files(self, folder, names):
         paths = {n: self.root / folder / (n + (".txt" if n == "tokens" else ".onnx"))
@@ -118,12 +137,13 @@ class SpeechModels:
             raise VoiceError("本机语音模型不完整，请先安装模型")
         return {n: str(p) for n, p in paths.items()}
 
-    def _recognizer(self, turbo):
+    def _recognizer(self, turbo, language=None):
         import sherpa_onnx as sh
 
         files = self._files("turbo" if turbo else "whisper", ["encoder", "decoder", "tokens"])
+        language = language or self.language
         model = sh.OfflineRecognizer.from_whisper(
-            **files, language="zh", task="transcribe", num_threads=4 if turbo else 3,
+            **files, language="" if language == "auto" else language, task="transcribe", num_threads=4 if turbo else 3,
             tail_paddings=180 if turbo else 60, enable_segment_timestamps=turbo)
         # Load weights and allocate the first inference buffers while idle.
         # Never ask for microphone access here or publish this dummy decode.
@@ -208,12 +228,20 @@ class SpeechModels:
                 return ""
             if (re.match(r"^(.{2,40})\1", compact) or compact.count("你好") > 1
                     or any(compact.endswith(compact[:n]) for n in range(2, min(40, len(compact)//2) + 1))):
-                return self.decode_answer(pcm)
+                if self.language == "zh":
+                    return self.decode_answer(pcm)
+                if self._base is None:
+                    self._base = self._recognizer(False)
+                return self._decode(self._base, pcm)
         return text
 
     def decode_answer(self, pcm):
         # A short yes/no utterance uses the same small local model regardless
         # of command settings. Never apply command corrections to an answer.
+        if self.language != "zh":
+            if self._answer is None:
+                self._answer = self._recognizer(False, language="zh")
+            return self._decode(self._answer, pcm)
         if self._base is None:
             self._base = self._recognizer(False)
         return self._decode(self._base, pcm)
@@ -388,6 +416,8 @@ class VoiceEngine:
         self._worker = None
         self._samples = []
         self._turbo = True
+        self._language = "zh"
+        self._service = False
         self._device = None
         self._request: _Request | None = None
         self._started = self._busy = self._wake = self._owner = False
@@ -432,6 +462,38 @@ class VoiceEngine:
             self._revoke()
             if self._started:
                 self.emit("ready", False)
+
+    def set_language(self, lang: str):
+        if lang not in transcription.LANGUAGES:
+            raise ValueError("识别语言无效")
+        with self._cv:
+            if lang != self._language:
+                self._language = lang
+                self._revoke()
+                if self._started:
+                    self.emit("ready", False)
+
+    def set_service(self, enabled: bool):
+        if type(enabled) is not bool:
+            raise ValueError("本地语音服务开关无效")
+        with self._cv:
+            if enabled != self._service:
+                self._service = enabled
+                self._revoke()
+
+    def _final_text(self, gen, pcm, offline):
+        # Only a final, still-current task can reach a separate service.
+        # Never forward enrollment, preview, keyword, or confirmation audio.
+        with self._cv:
+            if gen != self._generation:
+                raise _Cancelled()
+            service, language = self._service, self._language
+        if service:
+            try:
+                return transcription.transcribe(pcm, language)
+            except transcription.Unavailable:
+                self._send(gen, "status", "本机 Whisper 服务不可用，改用内置模型")
+        return offline(pcm)
 
     def set_device(self, device: int | None):
         if device is not None and (type(device) is not int or device < 0):
@@ -588,9 +650,11 @@ class VoiceEngine:
                     continue
                 gen = self._generation
                 turbo = self._turbo
+                language = self._language
                 learning, manual = self._learning, self._manual
                 wake = self._wake and not (learning or manual)
                 owner = wake and self._owner
+            models.set_language(language)
             if task is not None:
                 self._process_request(models, gen, task, turbo)
                 continue
@@ -614,6 +678,7 @@ class VoiceEngine:
                     self._revoke()
                     if not learning:
                         if value:
+                            self.emit("command_source", "wake" if wake else "manual")
                             self.emit("command", value)
                         else:
                             self.emit("status", "未收到明确指令或已取消")
@@ -655,7 +720,7 @@ class VoiceEngine:
                 else:
                     pcm = np.frombuffer(task.pcm, dtype="<i2").astype(np.float32) / 32768.0
                     clip = _manual_pcm(pcm)
-                    result = command_text(models.decode(clip), wake=False)
+                    result = command_text(self._final_text(gen, clip, models.decode), wake=False)
         except Exception:  # noqa: BLE001 - fail closed on native input/ASR errors
             # No retry or fallback from a faulty prompt stream to ordinary
             # commands. A lost block, model error or ambiguous answer stays inert.
@@ -719,8 +784,17 @@ class VoiceEngine:
         def send(kind, value):
             self._send(gen, kind, value)
 
+        split = wake and (self._language != "zh" or self._service)
+
+        def audio(quiet):
+            if split:
+                # Keep the Chinese keyword out of English language detection.
+                # The KeywordSpotter's lag marks the command boundary.
+                return np.pad(_utterance(frames[trigger:], quiet), (35 * FRAME, 0))
+            return _utterance(frames, quiet, manual=not wake)
+
         def preview(text):
-            if (body := command_text(text, wake)):
+            if (body := command_text(text, wake and not split)):
                 send("partial", body)
 
         kws = models.kws.create_stream() if wake else None
@@ -788,6 +862,13 @@ class VoiceEngine:
                             self._verify(models, ref, frames[max(0, trigger-83):trigger], threshold, .72)
                         send("listening", True)
                         send("status", "正在听指令")
+                        if split:
+                            if trigger < 8:
+                                raise _Rejected("未听清唤醒词，请再说一遍")
+                            keyword = models.decode_answer(np.concatenate(frames[:trigger]))
+                            if not (_PREFIX.match(keyword) or
+                                    re.match(r"^你好[ ,，]*(?:人境|仁敬|仁靖|人近)", keyword)):
+                                raise _Rejected("未听清唤醒词，请再说一遍")
                         for part in frames[trigger:]:
                             if np.std(part) > threshold:
                                 spoken += 1
@@ -823,10 +904,10 @@ class VoiceEngine:
                     if ref is None:
                         if not silence and spoken >= next_preview and hints < 4:
                             hints += 1
-                            predictor.try_decode(_utterance(frames, 0, manual=not wake))
+                            predictor.try_decode(audio(0))
                             next_preview = spoken + (55 if models.turbo_active else 32)
                         if silence == 9:
-                            predictor.try_decode(_utterance(frames, silence, manual=not wake))
+                            predictor.try_decode(audio(silence))
                     elif silence == 9:
                         # A matching wake word alone cannot expose someone
                         # else's command. Verify the command at the first
@@ -837,7 +918,7 @@ class VoiceEngine:
                         except _Rejected:
                             pass
                         else:
-                            predictor.try_decode(_utterance(frames, silence))
+                            predictor.try_decode(audio(silence))
                     if wake and silence >= (26 if spoken >= 20 else 38):
                         break
             # Keep Escape available through final verification and decoding.
@@ -852,8 +933,17 @@ class VoiceEngine:
                     raise _Rejected(str(exc)) from exc
             if ref is not None:
                 self._verify(models, ref, _command_frames(frames, trigger, threshold), threshold, .70)
-            text = predictor.finish(_utterance(frames, silence, manual=not wake))
-            return command_text(text, wake)
+            def final_decode(pcm):
+                text = predictor.finish(pcm)
+                # Automatic Chinese recognition benefits from keeping the
+                # full original utterance, especially for short commands.
+                if split and (self._language == "zh" or (
+                        self._language == "auto" and re.search(r"[一-鿿]", text))):
+                    return command_text(models.decode_answer(_utterance(frames, silence)), True)
+                return text
+
+            text = self._final_text(gen, audio(silence), final_decode)
+            return command_text(text, wake and not split)
         finally:
             predictor.join()
 

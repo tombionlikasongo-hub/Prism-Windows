@@ -86,7 +86,7 @@ class _Control:
 class PrismUI:
     """A single top-level avoids duplicate badges, focus fights and stale captions."""
 
-    def __init__(self, root: tk.Tk, action: Callable[[str, object], None]):
+    def __init__(self, root: tk.Tk, action: Callable[[str, object], None], *, compact=False):
         self.root = root
         self.action = action
         self._win32 = root.tk.call("tk", "windowingsystem") == "win32"
@@ -96,7 +96,7 @@ class PrismUI:
         root.title("Prism")
         self.flight = Flight()
         self._pose = self._opening = Pose()
-        self._progress = self._from = 1.0
+        self._progress = self._from = 0.0 if compact else 1.0
         self._heard_at = self._busy_at = 0.0
         self._clock = time.monotonic()
         self.shortcuts = "Ctrl + Shift + Space"
@@ -130,7 +130,9 @@ class PrismUI:
         self.entry.bind("<Return>", lambda _: self._submit())
         self.draft.trace_add("write", lambda *_: self._request())
         self.state = dict.fromkeys(BOOL_STATES, False)
-        self.page = "command"
+        self.provider = "DeepSeek"
+        self.follow = False
+        self.page = "mini" if compact else "command"
         self.status = "就绪"
         self.partial = self.notice = self.balance = ""
         self.notice_error = False
@@ -163,6 +165,8 @@ class PrismUI:
         root.protocol("WM_DELETE_WINDOW", lambda: action("quit", None))
         self._draw()
         root.deiconify()
+        if compact:
+            self._request(20)
 
     def _px(self, x):
         return round(self.scale*x)
@@ -206,6 +210,12 @@ class PrismUI:
             return  # Meter redraws on its own clock.
         elif kind == "partial":
             self.partial = str(value)
+        elif kind == "provider":
+            self.provider = str(value)
+        elif kind == "follow":
+            if self.follow and not value:
+                self.cx, self.top = (self.area[0]+self.area[2])/2, self.area[1]+self._px(6)
+            self.follow = bool(value)
         elif kind == "shortcuts":
             self.shortcuts = str(value)
         elif kind == "stage":
@@ -659,8 +669,8 @@ class PrismUI:
         self._button("delete_key", (343, 85, 61, 36), "删除", lambda: self._ask("delete_key"),
                      enabled=saved and free, color=DANGER)
         self._label(21, 147, "允许模型看屏", 13, bold=True)
-        self._label(21, 168, "执行时发送最终指令和完整的主屏幕截图给 DeepSeek", 11, MUTED)
-        self._toggle("vision", 151, saved and free)
+        self._label(21, 168, f"按需发送指令及所选范围画面给 {self.provider}", 11, MUTED)
+        self._toggle("vision", 151, (saved or self.provider != "DeepSeek") and free)
         self._pill(20, 190, 384, 1, 0, FIELD)
         self._label(21, 216, "本机语音", 14, bold=True)
         self._label(21, 237, "Whisper 识别 · 你好，棱镜 · 本机声纹", 12, MUTED)
@@ -703,6 +713,9 @@ class PrismUI:
 
     def _warning(self):
         title, detail = WARNINGS[self.confirm]
+        if self.confirm == "vision":
+            title = title.replace("DeepSeek",self.provider)
+            detail = detail.replace("DeepSeek",self.provider)
         self._label(28, 150, title, 19, bold=True)
         self._label(28, 213, detail, 14, MUTED, wrap=365)
         self._button("cancel", (28, 298, 175, 40), "取消", lambda: self._show("settings"))
@@ -762,6 +775,15 @@ class PrismUI:
             self._progress = int(not closing)
         w, h = self._size
         pixels = self._px(w), self._px(h)
+        tracking = (self.follow and closing and p >= 1 and not self.flight.inside and not self.drag
+                    and not self.state["busy"] and not self.state["listening"] and now>=self.expires)
+        if tracking:
+            px,py=self.root.winfo_pointerxy()
+            if self.area[0]<=px<self.area[2] and self.area[1]<=py<self.area[3]:
+                if abs(px-self.cx)>self._px(68) or abs(py-self.top-self._px(25))>self._px(52):
+                    gain=1 if self.state["reduced"] else .27
+                    self.cx += (px+self._px(84)-self.cx)*gain
+                    self.top += (py-self._px(66)-self.top)*gain
         x, y = _position(self.cx, self.top, pixels, self.area)
         self._left, self._top = x, y
         box = f"{pixels[0]}x{pixels[1]}+{x}+{y}"
@@ -801,6 +823,8 @@ class PrismUI:
                 if self._want_focus:
                     self._want_focus = False
                     self.entry.focus_force()
+        if tracking:
+            self._request(36)
         if not self.state["reduced"]:
             if p < 1:
                 self._request(12)
