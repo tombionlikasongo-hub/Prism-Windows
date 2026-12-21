@@ -102,6 +102,13 @@ class PlanTests(unittest.TestCase):
             self.run_session()
         self.assertNotIn(b"config/read", self.pipe.stdin.getvalue())
 
+    def test_no_prompt_with_web_search_or_forced_api_login(self):
+        for config in ({"web_search": "live"}, {"forced_login_method": "api"}):
+            self.config = {"config": config}
+            with self.assertRaises(ValueError):
+                self.run_session()
+            self.assertNotIn(b"private prompt", self.pipe.stdin.getvalue())
+
     def test_tool_requests_rejected(self):
         self.completed.insert(1, {"method": "item/commandExecution/requestApproval", "id": 72, "params": {}})
         with self.assertRaises(ValueError):

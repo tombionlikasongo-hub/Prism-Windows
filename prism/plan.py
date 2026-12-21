@@ -161,7 +161,9 @@ class Protocol:
             )
             raise ValueError(ERROR)
         p = msg.get("params", {})
-        if method in ("account/updated", "error"):
+        # Initialization may announce the current account before account/read.
+        # Once verified, a change invalidates the session.
+        if method == "error" or (method == "account/updated" and self.seq >= 3):
             raise ValueError(ERROR)
         if method in ("item/started", "item/completed", "turn/completed"):
             if not self.thread or p.get("threadId") != self.thread:
@@ -191,6 +193,8 @@ class Protocol:
         config = self.call("config/read", {"includeLayers": False, "cwd": str(cwd)})["config"]
         if (
             config.get("model_provider") not in (None, "openai")
+            or config.get("web_search") not in (None, "disabled")
+            or config.get("forced_login_method") not in (None, "chatgpt")
             or config.get("openai_base_url")
             or config.get("chatgpt_base_url") not in (None, "https://chatgpt.com/backend-api")
             or config.get("model_providers", {}).get("openai")
@@ -215,6 +219,8 @@ class Protocol:
         thread = result["thread"]
         if (
             result.get("isolatedDynamicTools") is not True
+            or not isinstance(thread.get("id"), str)
+            or not thread["id"]
             or result["modelProvider"] != "openai"
             or thread["modelProvider"] != "openai"
             or thread.get("ephemeral") is not True
