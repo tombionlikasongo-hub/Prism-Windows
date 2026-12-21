@@ -1,0 +1,12 @@
+Prism bundles one unmodified ONNX model, renamed locally as campplus.onnx.
+
+CAM++ | 3D-Speaker
+https://github.com/modelscope/3D-Speaker
+https://www.modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common
+The original model card declares Apache License 2.0.
+https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common/resolve/master/README.md
+For the text of the license see Apache-2.0.txt.
+
+ONNX export distributed by the sherpa-onnx project
+https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
+SHA-256 e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25
