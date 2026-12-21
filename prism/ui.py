@@ -5,17 +5,17 @@ user files, load models or start downloads.
 """
 from __future__ import annotations
 
-import math
 import sys
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageTk
 
-from .brand import ASSETS, Flight, artwork, orbit
+from .brand import ASSETS, Flight, Pose, artwork
+from .motion import BADGE, CENTER, AlphaLayer, color_key, ease, surface
 
 BG = "#08162c"
 FIELD = "#122943"
@@ -27,18 +27,18 @@ DANGER = "#ff98ac"
 BLUE = "#1361e3"
 KEY = "#02050b"  # Win32 transparency key, not used for any controls
 WIDTH = 424
-HEIGHT = {"mini": 38, "command": 176, "examples": 183, "settings": 496, "detail": 412}
+HEIGHT = {"mini": BADGE[1], "command": 176, "examples": 183, "settings": 496, "detail": 412}
 
 EXAMPLES = ("打开计算器", "打开下载文件夹", "打开抖音", "下一个视频", "下一个标签页", "向上滚动两次")
 
 WARNINGS = {
     "wake": ("开启免按键唤醒？", "麦克风将持续工作。附近的人和播放的录音也可能唤醒 Prism 并发出指令。"),
-    "vision": ("允许 DeepSeek 看屏？", "需要看屏时，Prism 会将最终指令和完整的主屏幕截图发送给 DeepSeek，可能包含个人信息并产生费用。"),
+    "vision": ("允许 DeepSeek 看屏？", "将按需向 DeepSeek 发送指令、可选偏好和所选窗口或整个主屏幕的截图。多步任务可能多次取图和计费。"),
     "delete_key": ("删除本机密钥？", "看屏功能将同时关闭。重新使用 DeepSeek 时，请再输入自己的密钥。"),
     "forget": ("删除本机声纹？", "下次使用声纹筛选时，需要重新录入三段声音。"),
     "clear": ("清空本机快捷记忆？", "已记住的常用操作和网站将从这台电脑移除。"),
 }
-BOOL_STATES = ("listening", "busy", "enrolled", "wake", "owner", "models", "ready", "has_key", "vision")
+BOOL_STATES = ("listening", "busy", "enrolled", "wake", "owner", "models", "ready", "has_key", "vision", "reduced")
 
 
 def _clamp(x, start, end):
@@ -63,40 +63,18 @@ def _position(center, top, size, area):
     return round(_clamp(center - w / 2, x, right - w)), round(_clamp(top, y, bottom - h))
 
 
-def _badge(scale, t=0.0, hover=0.0, mode="idle", level=0.0, awake=False, mark=False, phase=None):
-    """Draw the three moving facets and their light using oversampled pixels."""
+def _badge(scale, t=0.0, hover=0.0, mode="idle", level=0.0, awake=False, mark=False, phase=None,
+           *, pointer=(0, 0), status=None, expanded=False, reduced=False):
+    """Compose a single badge, including the transparent margin for the light."""
     if mark:
         side = round(30*scale)
-        return artwork("glyph").resize((side,side),Image.Resampling.LANCZOS)
-    w, h = 100, 38
-    k = scale * 3
-    img = Image.new("RGBA", (round(w * k), round(h * k)))
-    draw = ImageDraw.Draw(img)
-
-    def box(x, y, r, s):
-        return tuple(round(p * k) for p in (x-r, y-s, x+r, y+s))
-
-    cx, cy = w / 2, h / 2
-    half = 44 if mode == "listening" else 22 + 7*hover
-    height = 16 if mode == "listening" else 13 - 3*hover
-    draw.rounded_rectangle(box(cx, cy, half, height), height*k, fill=BG)
-    light = 0.16 + hover * 0.82 if mode != "listening" else 0.55 + level * 0.45
-    for step in range(round(9*k)):
-        i = step / k
-        q = (1 - i / 10) ** 3 * light
-        color = (8, round(22 + 105*q), round(44 + 180*q), 255)
-        draw.rounded_rectangle(box(cx, cy, half-i, height-i), (height-i)*k, fill=color)
-    if mode == "listening":
-        for j in range(-6, 7):
-            a = (0.55 + 0.45 * math.sin(11*t + 1.8*j)) * (1 - abs(j)*0.075)
-            height = 1.65 + (1.0 + 11*level) * a
-            color = (round(128 - 12*abs(j)), round(235 - 11*abs(j)), 255)
-            draw.rounded_rectangle(box(cx + j*4.7, cy, 1.45, height), 1.45*k, fill=color)
-    elif mode == "busy":
-        orbit(img, k, 0.20, 3.2*t, False)
-    else:
-        orbit(img, k, hover, phase if phase is not None else 1.53*t*hover, awake)
-    return img.resize((round(w*scale), round(h*scale)), Image.Resampling.LANCZOS)
+        return artwork("glyph").resize((side, side), Image.Resampling.LANCZOS)
+    if mode == "busy" and not hover:
+        hover, phase = .20, 3.2*t
+    angle = phase if phase is not None else 1.53*t*hover
+    return surface(scale, (94, 40) if expanded else BADGE, Pose(hover, angle, *pointer),
+                   status=status or (MINT if awake else None), listening=mode == "listening",
+                   expanded=expanded, elapsed=t, level=level, reduced=reduced)
 
 
 @dataclass
@@ -111,17 +89,25 @@ class PrismUI:
     def __init__(self, root: tk.Tk, action: Callable[[str, object], None]):
         self.root = root
         self.action = action
+        self._win32 = root.tk.call("tk", "windowingsystem") == "win32"
+        self._layer = None
+        self._software_only = not self._win32
         root.withdraw()
         root.title("Prism")
         self.flight = Flight()
-        self.phase = 0.0
-        if root.tk.call("tk", "windowingsystem") == "win32":
+        self._pose = self._opening = Pose()
+        self._progress = self._from = 1.0
+        self._heard_at = self._busy_at = 0.0
+        self._clock = time.monotonic()
+        self.shortcuts = "Ctrl + Shift + Space"
+        self.stage = ""
+        if self._win32:
             self.app_icon = tk.PhotoImage(master=root, file=str(ASSETS/"prism.png"))
             root.iconphoto(True, self.app_icon)
         root.configure(bg=KEY)
         root.overrideredirect(True)
         root.attributes("-topmost", True)
-        if root.tk.call("tk", "windowingsystem") == "win32":
+        if self._win32:
             root.attributes("-transparentcolor", KEY)
         self.area = _work_area(root)
         left, top, right, bottom = self.area
@@ -148,7 +134,7 @@ class PrismUI:
         self.status = "就绪"
         self.partial = self.notice = self.balance = ""
         self.notice_error = False
-        self.expires = self.level = self.hover = 0.0
+        self.expires = self.level = 0.0
         self.confirm = None
         self.controls: dict[str, _Control] = {}
         self.over = self.pressed = self.focused = None
@@ -160,7 +146,8 @@ class PrismUI:
         self._origin = self._size
         self._begin = 0.0
         self._box = None
-        self._brand = ImageTk.PhotoImage(_badge(self.scale, mark=True), master=root)
+        self._panel_cache = None
+        self._rendered_panel = None
         self.canvas.bind("<Motion>", self._motion)
         self.canvas.bind("<Leave>", lambda _: self._hover(None))
         self.canvas.bind("<ButtonPress-1>", self._down)
@@ -172,6 +159,7 @@ class PrismUI:
         self.canvas.bind("<KeyRelease-space>", lambda _: self._release())
         root.bind("<Tab>", self._tab)
         root.bind("<Escape>", self._escape)
+        root.bind("<Destroy>", self._destroy, add="+")
         root.protocol("WM_DELETE_WINDOW", lambda: action("quit", None))
         self._draw()
         root.deiconify()
@@ -194,7 +182,17 @@ class PrismUI:
     def update(self, kind: str, value: object):
         """Receive a state change on the Tk thread."""
         if kind in self.state:
+            changed = self.state[kind] != bool(value)
             self.state[kind] = bool(value)
+            if changed and kind in ("listening", "reduced", "busy"):
+                self.flight = Flight()
+                self._pose = Pose()
+                if kind == "listening":
+                    self._heard_at = time.monotonic()
+                elif kind == "busy":
+                    self._busy_at = time.monotonic()
+                if kind == "reduced" or self.state["listening"]:
+                    self._begin = 0
             if kind == "has_key":
                 self.balance = ""
                 if not value:
@@ -208,6 +206,10 @@ class PrismUI:
             return  # Meter redraws on its own clock.
         elif kind == "partial":
             self.partial = str(value)
+        elif kind == "shortcuts":
+            self.shortcuts = str(value)
+        elif kind == "stage":
+            self.stage = str(value)
         elif kind == "balance":
             self.balance = str(value) if self.state["has_key"] else ""
         elif kind in ("status", "result", "error"):
@@ -236,28 +238,41 @@ class PrismUI:
             return self.partial or "正在听…", CYAN
         if self.notice and time.monotonic() < self.expires:
             return self.notice, DANGER if self.notice_error else MINT
+        if self.stage:
+            return self.stage, CYAN
         if self.state["busy"]:
             return self.status if self.status != "就绪" else "正在执行…", CYAN
         return self.status, MUTED
 
     def _target(self):
         if self.page == "mini":
-            if self.state["busy"] or self.state["listening"] or time.monotonic() < self.expires:
-                return WIDTH, 80
-            return 100, 38
+            if self.state["busy"] or self.state["listening"] or self.stage or time.monotonic() < self.expires:
+                return WIDTH, 114
+            return BADGE
         return WIDTH, HEIGHT[self.page]
 
     def _show(self, page, *, focus=True):
         if self.hidden or self.holding:
             return
+        opening = self.page == "mini" and page != "mini"
+        if opening and not self._begin:
+            self._opening = self._pose
+        elif not self._begin:
+            self._opening = Pose()
+        self._from = self._progress
+        self.flight = Flight()
         self.confirm = self.over = self.pressed = self.focused = None
         self.page = page
         self.entry.place_forget()
         self.secret.delete(0, "end")
         self.secret.place_forget()
-        self._origin, self._begin = self._size, time.monotonic()
+        # The shell has its own bounds, independent of the caption below it.
+        self._origin = BADGE if self._progress == 0 else self._size
+        self._begin = time.monotonic() if not self.state["reduced"] and not self.state["listening"] else 0
         self._want_focus = focus and page == "command"
         self._request()
+        if opening and focus and page in ("command", "settings"):
+            self.action("panel_opened", None)
 
     def toggle(self):
         self._show("command" if self.page == "mini" else "mini")
@@ -266,6 +281,8 @@ class PrismUI:
         if self.hidden:
             return
         self.hidden = True
+        if self._layer:
+            self._layer.hide()
         self._want_focus = False
         self.secret.delete(0, "end")
         self.confirm = self.drag = self.pressed = None
@@ -277,6 +294,12 @@ class PrismUI:
             self.hidden = False
             self._draw()
             self.root.deiconify()
+            self._request()
+
+    def _destroy(self, event):
+        if event.widget == self.root and self._layer:
+            self._layer.close()
+            self._layer = None
 
     def _submit(self):
         text = self.draft.get().strip()
@@ -285,6 +308,10 @@ class PrismUI:
         self.draft.set("")
         self._show("mini", focus=False)
         self.action("submit", text)
+
+    def _advanced(self):
+        self.secret.delete(0, "end")
+        self.action("advanced", None)
 
     def _example(self, text):
         self.draft.set(text)
@@ -362,12 +389,17 @@ class PrismUI:
 
     def _hover(self, name):
         if name != self.over:
+            if self.over == "badge":
+                self.flight.track(time.monotonic(), None)
             self.over = name
             self.canvas.configure(cursor="hand2" if name else "")
             self._request()
 
     def _motion(self, e):
-        self._hover(self._hit(e))
+        name = self._hit(e)
+        if name == "badge" and not self.state["reduced"] and not self.state["listening"]:
+            self.flight.track(time.monotonic(), ((e.x/self.scale-self._size[0]/2)/22, (e.y/self.scale-CENTER)/13))
+        self._hover(name)
 
     def _down(self, e):
         self.pressed = self._hit(e)
@@ -386,8 +418,8 @@ class PrismUI:
         if abs(e.x_root-x) + abs(e.y_root-y) > self._px(4):
             self.pressed = None
             left, up, right, down = self.area
-            self.cx = _clamp(cx+e.x_root-x, left+self._px(50), right-self._px(50))
-            self.top = _clamp(top+e.y_root-y, up, down-self._px(38))
+            self.cx = _clamp(cx+e.x_root-x, left+self._px(BADGE[0]/2), right-self._px(BADGE[0]/2))
+            self.top = _clamp(top+e.y_root-y, up, down-self._px(BADGE[1]))
             self._request()
 
     def _up(self, e):
@@ -400,7 +432,7 @@ class PrismUI:
         self._request()
 
     def _key(self, e):
-        if e.state & 0x0004:  # Global Ctrl+Shift+Space is owned by the host.
+        if e.state & 0x0004:  # Modified shortcuts are owned by the host.
             return
         name = self.focused
         if name == "hold":
@@ -479,13 +511,76 @@ class PrismUI:
         self._pill(x, y-11, 42, 22, 11, BLUE if on else "#2b4665")
         self._pill(x+(23 if on else 3), y-8, 16, 16, 8, INK if enabled else "#8195ad")
 
-    def _spectrum(self, x, y, mode="idle"):
-        image = _badge(self.scale, time.monotonic(), self.hover, mode, self.level, self.state["wake"], phase=self.phase)
+    def _status_dot(self):
+        if self.state["listening"]:
+            return "#62dcff"
+        if self.state["busy"] or self.stage:
+            return "#ffbd6c"
+        if self.notice_error and self._clock < self.expires:
+            return DANGER
+        if self.state["ready"] or self.state["wake"]:
+            return MINT
+        return MUTED
+
+    def _spectrum(self, x, y, mode="idle", expanded=False):
+        started = self._heard_at if mode == "listening" else self._busy_at
+        pose = self._pose
+        image = _badge(self.scale, max(0, self._clock-started), pose.pull, mode, self.level,
+                       phase=pose.angle, pointer=(pose.x, pose.y), status=self._status_dot(),
+                       expanded=expanded, reduced=self.state["reduced"])
+        if self._win32 and not expanded:
+            if self._composite(image, self._left+self._px(x-BADGE[0]/2), self._top):
+                # This inset canvas backing receives pointer input. Only the
+                # alpha surface draws the mark, light, or microphone bars.
+                width = 56 if mode == "listening" else 40
+                dy = 4.6*pose.pull
+                h = 22-6*pose.pull
+                self._pill(x-width/2, CENTER+dy-h/2, width, h, h/2, BG)
+                return
+            image = color_key(image)
         self._face = ImageTk.PhotoImage(image, master=self.root)
         self.canvas.create_image(self._px(x), self._px(y), image=self._face)
 
+    def _composite(self, image, x, y):
+        if self._software_only or not self.root.winfo_viewable():
+            return False
+        try:
+            if self._layer is None:
+                self._layer = AlphaLayer(self.root)
+            self._layer.show(image, x, y)
+            return True
+        except (OSError, AttributeError, ValueError):
+            if self._layer:
+                self._layer.close()
+                self._layer = None
+            self._software_only = True
+            return False
+
+    def _panel(self, w, h, progress):
+        key = (w, h, self._status_dot(), progress)
+        if self._panel_cache != key or progress < 1:
+            image = surface(self.scale, (w, h), self._opening, progress=progress, status=self._status_dot())
+            if self._win32 and progress < 1:
+                if progress < .34 and self._composite(image, self._left, self._top):
+                    return
+                image = color_key(image)
+            self._rendered_panel = ImageTk.PhotoImage(image, master=self.root)
+            self._panel_cache = key
+        self.canvas.create_image(0, 0, anchor="nw", image=self._rendered_panel)
+
+    def _caption(self, text, size, width):
+        """Prefer the newest words, keeping both lines within measured bounds."""
+        text = " ".join(text.split())
+        font = self._font(size)
+        if font.measure(text) <= self._px(width):
+            return text
+        last = self._trim(text, size, width, True)[1:]
+        if not last:
+            return "…"
+        first = self._trim(text[:-len(last)], size, width, True)
+        return first.rstrip()+"\n"+last.lstrip()
+
     def _header(self):
-        self.canvas.create_image(self._px(31), self._px(26), image=self._brand)
         home = self.page == "command"
         title = {"command": "Prism", "settings": "Prism  /  设置", "examples": "Prism  /  示例"}
         self._label(54, 25, title[self.page], 17, bold=True)
@@ -505,8 +600,8 @@ class PrismUI:
         self._pill(17, 51, 390, 48, 13, FIELD)
         if listening:
             self.entry.place_forget()
-            self._spectrum(69, 75, "listening")
-            self._label(124, 75, self._trim(self.partial or "正在听…", 14, 270, True), 14, CYAN)
+            self._spectrum(69, 75, "listening", expanded=True)
+            self._label(124, 75, self._caption(self.partial or "正在听…", 14, 270), 14, CYAN)
         else:
             self.entry.place(x=self._px(31), y=self._px(62), width=self._px(292), height=self._px(26))
             if not self.draft.get() and self.root.focus_get() != self.entry:
@@ -518,7 +613,7 @@ class PrismUI:
                          enabled=not busy and bool(self.draft.get().strip()))
         self._button("hold", (17, 108, 94, 32), "松开发送" if self.holding else "按住说话",
                      self._press, color=CYAN, enabled=not busy and (not listening or self.holding))
-        self._label(122, 124, "Ctrl + Shift + Space", 11, MUTED)
+        self._label(122, 124, self._trim(self.shortcuts, 11, 112), 11, MUTED)
         self._button("examples", (234, 108, 56, 32), "示例", lambda: self._show("examples"),
                      enabled=not busy and not listening, color=CYAN, fill=None, size=12)
         if self.state["has_key"]:
@@ -590,15 +685,16 @@ class PrismUI:
         self._pill(20, 370, 384, 1, 0, FIELD)
         self._label(21, 396, "本机快捷记忆", 13, bold=True)
         self._label(21, 417, "常用操作和网站", 12, MUTED)
-        self._button("clear", (304, 390, 100, 33), "清空记忆", lambda: self._ask("clear"), color=DANGER)
+        self._button("clear", (196, 390, 94, 33), "清空记忆", lambda: self._ask("clear"), color=DANGER)
+        self._button("advanced", (304, 390, 100, 33), "更多设置", self._advanced, color=CYAN, enabled=free)
         self._pill(18, 438, 388, 43, 11, FIELD)
         line, color = self._feedback()
         if line == "就绪":
-            line = "Ctrl + Shift + P 展开或收起  ·  Esc 停止任务"
+            line = f"按住 {self.shortcuts} 说话  ·  Esc 停止任务"
         self._label(31, 459, self._trim(line, 12, 360), 12, color)
 
     def _detail(self):
-        self._label(22, 29, "操作提示" if self.notice_error else "上次结果", 17,
+        self._label(55, 29, "操作提示" if self.notice_error else "上次结果", 17,
                     DANGER if self.notice_error else MINT, bold=True)
         self._button("return", (337, 13, 65, 32), "返回", lambda: self._show("command"))
         text = " ".join(self.notice.split())
@@ -617,20 +713,25 @@ class PrismUI:
     def _mini(self, w, h):
         listening, busy = self.state["listening"], self.state["busy"]
         mode = "listening" if listening else "busy" if busy else "idle"
-        self._spectrum(w/2, 19, mode)
-        self.controls["badge"] = _Control((w/2-49, 0, 98, 38), self.toggle)
-        if h > 38:
-            line, color = self._feedback()
-            words = self._trim(line, 13, 309, listening)
-            self._pill(12, 41, 400, 35, 16, BG)
-            self._label(27, 58, words, 13, color)
-            if listening or busy:
-                self._button("stop", (347, 45, 57, 27), "停止", self._stop, color=DANGER, fill="#402139", size=12)
-            elif words != line:
-                self._button("detail", (347, 45, 57, 27), "完整", lambda: self._show("detail"),
-                             color=CYAN, fill=None, size=12)
-            else:
-                self._button("dismiss", (347, 45, 57, 27), "收起", self._expire_now, color=MUTED, fill=None, size=12)
+        self._spectrum(w/2, BADGE[1]/2, mode)
+        self.controls["badge"] = _Control((w/2-49, 0, 98, BADGE[1]-6), self.toggle)
+        if h <= BADGE[1]:
+            return
+        line, color = self._feedback()
+        words = self._caption(line, 14, 309) if listening else self._trim(line, 13, 309)
+        height = 57 if "\n" in words else 36
+        cy = 54+height/2
+        self._pill(12, 54, 400, height, 16, BG)
+        self._label(27, cy, words, 14 if listening else 13, color)
+        rect = (347, cy-13.5, 57, 27)
+        if listening or busy:
+            self._button("stop", rect, "停止", self._stop, color=DANGER, fill="#402139", size=12)
+        elif self.stage:
+            self._button("open", rect, "展开", self.toggle, color=CYAN, fill=None, size=12)
+        elif words != line:
+            self._button("detail", rect, "完整", lambda: self._show("detail"), color=CYAN, fill=None, size=12)
+        else:
+            self._button("dismiss", rect, "收起", self._expire_now, color=MUTED, fill=None, size=12)
 
     def _expire_now(self):
         self.expires = 0
@@ -646,33 +747,45 @@ class PrismUI:
             self._scheduled = None
         if self.hidden:
             return
-        now = time.monotonic()
+        now = self._clock = time.monotonic()
         target = self._target()
-        p = min(1.0, (now-self._begin)/0.195) if self._begin else 1.0
+        closing = self.page == "mini"
+        duration = .18 if closing else .21
+        p = ease((now-self._begin)/duration) if self._begin else 1.0
         if p < 1:
-            s = p*p*(3-2*p)
-            self._size = tuple(a + (b-a)*s for a, b in zip(self._origin, target))
+            end = BADGE if closing else target
+            self._size = tuple(a+(b-a)*p for a, b in zip(self._origin, end))
+            self._progress = self._from + (int(not closing)-self._from)*p
         else:
             self._begin = 0
             self._size = target
+            self._progress = int(not closing)
         w, h = self._size
         pixels = self._px(w), self._px(h)
         x, y = _position(self.cx, self.top, pixels, self.area)
+        self._left, self._top = x, y
         box = f"{pixels[0]}x{pixels[1]}+{x}+{y}"
         if self._box != box:
             self.root.geometry(box)
             self._box = box
         self.canvas.delete("all")
         self.controls.clear()
-        hover = 1.0 if self.over == "badge" else 0.0
-        self.hover, self.phase = self.flight.sample(now, bool(hover))
+        if self._layer and self._progress >= .34:
+            self._layer.hide()
         if p < 1:
-            self._pill(0, 0, w, h, 20, BG)
-            self.canvas.create_image(self._px(w/2), self._px(min(h/2, 28)), image=self._brand)
-        elif self.page == "mini":
+            # The mark rides the expanding surface. Reveal only the field shape,
+            # never a bitmap of private command, balance or credential text.
+            f = self._progress
+            self._panel(w, h, f)
+            field = max(0, (f-.34)/.66)
+            if field and (closing or self.page == "command"):
+                inset = 17+33*(1-f)
+                self._pill(inset, 20+31*f, w-2*inset, 48*field, 13, FIELD)
+        elif closing:
+            self._pose = self.flight.pose(now)
             self._mini(w, h)
         else:
-            self._pill(0, 0, w, h, 20, BG)
+            self._panel(w, h, 1)
             if self.confirm:
                 self._warning()
             elif self.page == "detail":
@@ -688,9 +801,10 @@ class PrismUI:
                 if self._want_focus:
                     self._want_focus = False
                     self.entry.focus_force()
-        if p < 1:
-            self._request(15)
-        elif self.page == "mini" and (hover or self.hover > 0.005 or self.state["busy"]):
-            self._request(17)
-        elif self.state["listening"] and self.page != "settings":
-            self._request(30)
+        if not self.state["reduced"]:
+            if p < 1:
+                self._request(12)
+            elif self.page == "mini" and (self.flight.inside or self._pose.pull > 0 or self.state["busy"]):
+                self._request(16)
+            elif self.state["listening"] and self.page in ("command", "mini"):
+                self._request(22)

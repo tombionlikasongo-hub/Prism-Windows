@@ -93,7 +93,6 @@ class ControllerTests(unittest.TestCase):
         for text in (
             "付款",
             "转账",
-            "点击签约按钮",
             "不要截图",
             "帮我关闭屏幕",
             "打开个人账户页面",

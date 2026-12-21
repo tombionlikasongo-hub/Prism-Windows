@@ -4,9 +4,11 @@ import tkinter as tk
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from prism.actions import Actions
-from prism.ui import PrismUI, EXAMPLES, WARNINGS, _badge, _position
+from prism.motion import BADGE, AlphaLayer
+from prism.ui import EXAMPLES, WARNINGS, PrismUI, _badge, _position
 
 
 class BadgeTests(unittest.TestCase):
@@ -18,7 +20,7 @@ class BadgeTests(unittest.TestCase):
 
     def test_motion_and_meter(self):
         idle = _badge(1.25)
-        self.assertEqual(idle.size, (125, 48))
+        self.assertEqual(idle.size, tuple(round(n*1.25) for n in BADGE))
         self.assertEqual(idle.getpixel((0, 0))[3], 0)
         self.assertNotEqual(idle.tobytes(), _badge(1.25, hover=1).tobytes())
         quiet = _badge(1.25, t=1, mode="listening").tobytes()
@@ -51,6 +53,7 @@ class WindowTests(unittest.TestCase):
     def setUp(self):
         self.events.clear()
         self.ui.notice = self.ui.status = ""
+        self.ui.stage = ""
         self.ui.expires = 0
         for state in self.ui.state:
             self.ui.update(state, False)
@@ -93,7 +96,7 @@ class WindowTests(unittest.TestCase):
         self.ui.update("busy", False)
         self.ui.update("result", "已打开计算器")
         self.assertEqual(self.ui._feedback()[0], "已打开计算器")
-        self.assertGreater(self.ui._target()[1], 38)
+        self.assertGreater(self.ui._target()[1], BADGE[1])
 
     def test_hold_releases_outside_and_stop_cancels(self):
         self.ui.update("models", True)
@@ -120,12 +123,17 @@ class WindowTests(unittest.TestCase):
         self.ui.update("listening", True)
         self.ui.update("partial", "测试文本" * 30 + "最后几个字")
         self.open_page("mini")
-        self.assertTrue(self.ui._trim(self.ui.partial, 13, 309, True).endswith("最后几个字"))
+        shown = self.ui._caption(self.ui.partial, 14, 309)
+        self.assertTrue(shown.endswith("最后几个字"))
+        self.assertTrue(shown.startswith("…"))
+        self.assertEqual(len(shown.splitlines()), 2)
+        for line in shown.splitlines():
+            self.assertLessEqual(self.ui._font(14).measure(line), self.ui._px(309))
         self.activate("stop")
         self.assertEqual(self.events, [("stop", None)])
         self.ui.update("listening", False)
         self.assertEqual(self.ui.partial, "")
-        self.assertEqual(self.ui._target()[1], 38)
+        self.assertEqual(self.ui._target(), BADGE)
 
     def test_consent_and_deletion_are_not_implicit(self):
         for name in WARNINGS:
@@ -166,7 +174,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.ui.secret.get(), "")
         self.assertEqual(len(self.events), 1)
 
-    def test_balance_only_on_click(self):
+    def test_balance_request_separate_from_panel_notification(self):
         self.ui.update("has_key", True)
         for page in ("settings", "mini", "command"):
             self.open_page(page)
@@ -204,6 +212,83 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self.ui.hidden)
         self.assertEqual(self.events, [])
 
+    def test_native_renderer_falls_back_on_error_and_hides_for_capture(self):
+        self.open_page("mini")
+        if self.ui._win32:
+            # Exercise real Windows bitmap, alpha and owner APIs in CI without
+            # showing a window on the desktop or interacting with user input.
+            layer = AlphaLayer(self.root)
+            try:
+                with patch.object(layer._user, "ShowWindow", return_value=0):
+                    layer.show(_badge(1.25, hover=.7), -30000, -30000)
+                    layer.hide()
+            finally:
+                layer.close()
+        with patch.object(self.ui, "_win32", True), patch.object(self.ui, "_software_only", False), \
+                patch.object(self.root, "winfo_viewable", return_value=True), \
+                patch.object(self.ui, "_layer", Mock()):
+            layer = self.ui._layer
+            self.ui._draw()
+            layer.show.assert_called_once()
+            self.ui.hide_for_capture()
+            layer.hide.assert_called_once()
+            layer.show.side_effect = OSError("unavailable")
+            self.ui.restore_after_capture()
+            layer.close.assert_called_once()
+            self.assertTrue(self.ui._software_only)
+            self.assertIn("badge", self.ui.controls)
+
+    def test_advanced_settings_and_custom_shortcut(self):
+        self.ui.update("shortcuts", "Alt + K")
+        self.ui._draw()
+        text = [self.ui.canvas.itemcget(i, "text") for i in self.ui.canvas.find_all()
+                if self.ui.canvas.type(i) == "text"]
+        self.assertIn("Alt + K", text)
+        self.open_page("settings")
+        self.ui.secret.insert(0, "unsaved")
+        self.activate("advanced")
+        self.assertEqual(self.ui.secret.get(), "")
+        self.assertEqual(self.events, [("advanced", None)])
+
+    def test_stage_and_reduced_motion(self):
+        self.ui.update("reduced", True)
+        self.open_page("mini")
+        self.ui.update("stage", "正在准备")
+        self.ui._draw()
+        self.assertEqual(self.ui._feedback()[0], "正在准备")
+        self.assertGreater(self.ui._target()[1], BADGE[1])
+        self.ui.update("stage", "")
+        self.ui.update("listening", True)
+        self.ui._draw()
+        self.assertIsNone(self.ui._scheduled)
+        self.ui.toggle()
+        self.ui._draw()
+        self.assertEqual(self.ui._progress, 1)
+        self.assertIsNone(self.ui._scheduled)
+
+    def test_toggle_reverses_at_visible_position(self):
+        self.open_page("mini")
+        with patch("prism.ui.time.monotonic", return_value=50) as now:
+            self.ui._motion(SimpleNamespace(x=self.ui._px(70), y=self.ui._px(28)))
+            now.return_value += .2
+            self.ui._draw()
+            visible = self.ui._pose
+            self.assertGreater(visible.pull, 0)
+            self.ui.toggle()
+            self.assertEqual(self.ui._opening, visible)
+            now.return_value += .06
+            self.ui._draw()
+            intermediate = self.ui._size
+            self.assertLess(self.ui._progress, 1)
+            self.assertGreater(self.ui._progress, 0)
+            self.ui.toggle()
+            self.ui._draw()
+            self.assertEqual(intermediate, self.ui._size)
+            now.return_value += .2
+            self.ui._draw()
+            self.assertEqual(self.ui._size, BADGE)
+        self.assertEqual(self.events, [("panel_opened", None)])
+
     def test_keyboard_and_drag(self):
         self.open_page("mini")
         self.ui._down(SimpleNamespace(x=self.ui._px(50), y=self.ui._px(18), x_root=100, y_root=100))
@@ -214,7 +299,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.ui.page, "command")
         self.ui._escape(None)
         self.assertEqual(self.ui.page, "mini")
-        self.assertEqual(self.events, [])
+        self.assertEqual(self.events, [("panel_opened", None)])
 
 
 if __name__ == "__main__":

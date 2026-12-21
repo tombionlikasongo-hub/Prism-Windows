@@ -1,35 +1,25 @@
-"""Tk owns UI state. Each worker owns exactly one revocable ticket."""
+"""Tk owns state. Workers hold revocable per-task tickets, never UI objects."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+import json
 import os
 import queue
-import re
 import sys
 import threading
 import time
-import tkinter as tk
 from pathlib import Path
 
-from . import cloud, desktop, models
-from .vault import Vault
-from .actions import Actions, click_at, cursor_position, scroll_at
+from . import agent, cloud, desktop, models, overlay, preferences
+from .actions import Actions, cursor_position, scroll_at
+from .bridge import Bridge
+from .core import Core
+from .panel import Advanced
+from .tasks import Task, LAUNCH, parse_lines
 from .ui import PrismUI
-from .voice import VoiceEngine
-
-RESTRICTED = re.compile(
-    r"sk-[a-z0-9_-]{12,}|api[ _-]?key|提交|发送|发布|付款|支付|转[账帐]|转款|签字|签名|签[约署]|签合同|合同|汇款|收款|充[值錢钱]|下单|"
-    r"购买|交易|提现|结算|银行卡|信用卡|密码|验证码|密钥|口令|删除|卸载|安装|"
-    r"付款|轉帳|簽署|簽約|合約|密碼|驗證碼|刪除|[a-z]+://[^ /]*@|"
-    r"(?<![a-z])(?:pay(?:ment)?|transfer|purchase|buy|order|checkout|wire|sign(?:ature)?|contract|"
-    r"password|passcode|otp|delete|install|send|submit|publish)(?![a-z])",
-    re.I,
-)
-NO_AUTOMATION = "这类操作请在目标应用中亲自核对并完成。"
-
-
-def restricted(text):
-    return bool(RESTRICTED.search(text) or RESTRICTED.search(re.sub(r"\s+", "", text)))
+from .vault import Vault
+from .voice import VoiceEngine, CORE_MAX_SECONDS
 
 
 def local_dir():
@@ -44,70 +34,8 @@ def packaged_models():
     ) / "models"
 
 
-def confirmation(root, proposal, image, reply):
-    """A fresh physical mouse button click, no voice or default Enter approval."""
-    from PIL import ImageTk, ImageDraw
-
-    popup = tk.Toplevel(root)
-    popup.withdraw()
-    popup.title("Prism · 确认一次操作")
-    popup.configure(bg="#0B1426", padx=22, pady=16)
-    popup.resizable(False, False)
-    popup.attributes("-topmost", True)
-    desc = {"click": "单击", "double": "双击", "up": "向上滚动", "down": "向下滚动"}[proposal.kind]
-
-    def label(text, colour, size):
-        tk.Label(
-            popup,
-            text=text,
-            bg="#0B1426",
-            fg=colour,
-            wraplength=425,
-            justify="left",
-            font=("Microsoft YaHei UI", size),
-        ).pack(pady=5, anchor="w")
-
-    label(f"确认{desc}标记处？", "#EEF7FF", 15)
-    label("目标提示  " + proposal.label, "#BBD9FF", 11)
-    crop = image.copy()
-    draw = ImageDraw.Draw(crop)
-    draw.ellipse((123, 51, 147, 75), outline="white", width=4)
-    draw.ellipse((123, 51, 147, 75), outline="#E02B48", width=2)
-    photo = ImageTk.PhotoImage(crop, master=popup)
-    popup.preview = photo
-    tk.Label(popup, image=photo, bd=0).pack(pady=8)
-    label("请核对红圈内的实际内容。涉及资金或签约请取消并自行操作。20 秒后自动取消。", "#F8C68D", 10)
-    bar = tk.Frame(popup, bg="#0B1426")
-    bar.pack(fill="x", pady=6)
-
-    def finish(yes=False):
-        if not popup.winfo_exists():
-            return
-        popup.after_cancel(timeout)
-        popup.destroy()
-        reply(yes)
-
-    for word, yes in [("取消", False), ("仅允许本次", True)]:
-        btn = tk.Button(
-            bar,
-            text=word,
-            width=13,
-            takefocus=False,
-            font=("Microsoft YaHei UI", 11),
-            command=lambda v=yes: finish(v),
-        )
-        btn.pack(side="right" if yes else "left", padx=4)
-    popup.protocol("WM_DELETE_WINDOW", finish)
-    popup.bind("<Escape>", lambda _: finish())
-    timeout = popup.after(20_000, finish)
-    popup.update_idletasks()
-    w, h = popup.winfo_reqwidth(), popup.winfo_reqheight()
-    popup.geometry(
-        f"+{max(0, (root.winfo_screenwidth() - w) // 2)}+{max(0, (root.winfo_screenheight() - h) // 2)}"
-    )
-    popup.deiconify()
-    popup.lift()
-    return popup
+def worker(fn):
+    threading.Thread(target=fn, daemon=True).start()
 
 
 class Controller:
@@ -115,27 +43,89 @@ class Controller:
         self.root = root
         self.events = queue.SimpleQueue()
         self.data = local_dir()
+        self.options = preferences.Options.read(self.data)
+        self.history = preferences.History(self.data)
+        self.hud = self.hud_timer = None
+        self.target = None
         self.vision = False
         self.vault = Vault(self.data)
         self.path = self.data / "models"
         self.actions = Actions(self.data)
-        self.job = self.popup = self.draft = None
-        self.voice_epoch = 0
+        self.actions.set_enabled(self.options.remember)
+        self.job = self.popup = self.draft = self.flying = self.advanced = self.task = (
+            None
+        )
+        self.voice_epoch = self.key_epoch = 0
         self.wake = self.owner = self.has_models = self.downloading = False
+        self.turbo_busy = False
+        self.turbo_status = "正在检查本机语音模型"
+        self.last_balance = float("-inf")
+        self.balance_query = None
         self.alive = True
+        self.held = self.core_held = self.external = False
+        self.narration = None
+        self.mcp_mode = "dry-run"
+        self.mcp_tasks = {}
+        self.mcp_number = 0
+        self.reply = None
         self.ui = PrismUI(root, self.action)
+        self.core = Core(lambda s, k, v: self.events.put(("core", s, (k, v))))
+        self.bridge = Bridge(lambda message: self.events.put(("mcp", None, message)))
         self.voice = VoiceEngine(self.path, self._voice_event)
+        self.voice_settings()
         self.post("enrolled", self.voice.enrolled)
         self.post("has_key", self.vault.path.is_file())
-        self.hotkeys = desktop.Hotkeys(lambda k, v: self.events.put(("hot", k, v)))
+        self.hotkeys = desktop.Hotkeys(
+            lambda k, v: self.events.put(("hot", k, v)), self.options
+        )
         self._models(False)
-        self.root.after(20, self._pump)
+        self.root.after(18, self._pump)
 
     def post(self, kind, value):
         self.ui.update(kind, value)
+        if kind == "level" or kind == "listening" and value:
+            self.core.indicator("LISTEN", float(value) if kind == "level" else 0)
+        elif kind == "listening" and not value and not self.job:
+            self.core.indicator("IDLE")
+        elif kind == "result":
+            self.core.indicator("DONE")
+        elif kind == "error":
+            self.core.indicator("ERROR")
 
     def _voice_event(self, kind, value):
         self.events.put((self.voice_epoch, kind, value))
+
+    def voice_settings(self):
+        o = self.options
+        self.voice.set_turbo(o.turbo)
+        self.voice.set_device(None if o.device < 0 else o.device)
+        self.post("shortcuts", o.talk.replace("+", " + "))
+        self.post("reduced", o.reduced)
+
+    def configure(self, opts, target):
+        if self.job:
+            raise ValueError("请先停止当前任务。")
+        if target and target not in desktop.windows().values():
+            raise ValueError("所选窗口已关闭，请重新选择。")
+        opts.save(self.data)
+        old = self.options
+        self.options = opts
+        changed_scope = self.target != target
+        self.target = target
+        self.actions.set_enabled(opts.remember)
+        self.voice_settings()
+        if (old.talk, old.panel, old.stop) != (opts.talk, opts.panel, opts.stop):
+            self.hotkeys.change(opts)
+        if old.practice and not opts.practice:
+            self.wake = False
+            self.post("wake", False)
+        if old.use_notes != opts.use_notes or old.notes != opts.notes or changed_scope:
+            self.vision = False
+            self.post("vision", False)
+        self.post(
+            "result",
+            "已保存设置 · " + ("当前仅共享指定窗口" if target else "当前范围为主屏幕"),
+        )
 
     def _models(self, download):
         if self.downloading:
@@ -150,23 +140,42 @@ class Controller:
                     if download or path.is_dir():
                         models.install(
                             self.path,
-                            lambda text: self.events.put(("ui", "status", text)),
+                            lambda msg: self.events.put(("ui", "status", msg)),
                             bundled=None if download else path,
                         )
                     else:
-                        self.events.put(("model", False, "可输入文字，语音模型可从设置下载"))
+                        self.events.put(
+                            ("model", False, "可输入文字，语音模型可从设置下载")
+                        )
                         return
-                self.events.put(("model", True, "本地语音已启用"))
+                self.events.put(("model", True, "本地语音已就绪"))
             except Exception:
                 self.events.put(("model", False, "无法准备模型，请在设置里重试下载。"))
 
-        threading.Thread(target=load, daemon=True).start()
+        worker(load)
+
+    def _turbo(self):
+        if not self.has_models or self.turbo_busy:
+            return
+        self.turbo_busy = True
+        self.turbo_status = "正在检查 Turbo 模型…"
+
+        def install():
+            try:
+                models.install_turbo(
+                    self.path, lambda msg: self.events.put(("turbo", None, msg))
+                )
+                self.events.put(("turbo", True, "Turbo 已校验，可优先使用"))
+            except Exception:
+                self.events.put(("turbo", False, "下载或校验失败，基础模型仍可用。"))
+
+        worker(install)
 
     def _pump(self):
         try:
-            for _ in range(100):
+            for _ in range(150):
                 if not self.alive or self.events.empty():
-                    return
+                    break
                 origin, kind, value = self.events.get()
                 if origin == "hot":
                     self.action(kind, value)
@@ -175,100 +184,200 @@ class Controller:
                     self.post("models", self.has_models)
                     self.post("status", value)
                     if self.has_models:
-                        self._restart()
+                        self.turbo_status = "Base 已就绪 · 可选安装 Turbo"
+                        if not self.advanced:
+                            self._restart()
+                    else:
+                        self.turbo_status = "请先安装基础模型"
+                elif origin == "turbo":
+                    self.turbo_status = str(value)
+                    if kind is not None:
+                        self.turbo_busy = False
+                        if kind and not (
+                            self.advanced or self.job or self.ui.state["listening"]
+                        ):
+                            self._restart()
                 elif origin == "ui":
                     self.post(kind, value)
+                elif origin == "core":
+                    if kind == self.core.serial:
+                        self._hardware(*value)
+                elif origin == "mcp":
+                    self._mcp(*value)
+                elif origin == "speech":
+                    if kind is self.narration:
+                        self._quiet()
+                elif origin == "balance":
+                    if self.balance_query is kind:
+                        self.balance_query = None
+                        if value:
+                            self.post("balance", value)
                 elif isinstance(origin, threading.Event):
-                    if origin is not self.job or origin.is_set():
-                        continue
-                    if kind == "pending":
-                        self.post("status", "正在看屏，按 Esc 取消")
-                        self.ui.restore_after_capture()
-                    elif kind == "confirm":
-                        if self.ui.hidden:
-                            self._ask(origin, *value)
-                        else:
-                            self.ui.hide_for_capture()
-                            self.root.after(
-                                165,
-                                lambda t=origin, args=value: self._ask(t, *args) if self.job is t else None,
-                            )
-                    else:
-                        self.finish(origin, kind, value)
-                elif origin == self.voice_epoch and self.job is None:
-                    if kind == "command":
-                        if not self.ui.confirm and self.ui.page != "settings":
-                            self.submit(value)
-                        elif not self.ui.confirm:
-                            self.post("error","请先收起设置，再说一遍指令。")
-                    else:
-                        if kind == "partial" and value and not restricted(value):
-                            self.draft = (value, time.monotonic(), self.actions.plan(value))
-                        if kind == "error" and self.wake and not self.ui.state.get("ready", False):
-                            self.wake = False
-                            self.post("wake", False)
-                        self.post(kind, value)
+                    if origin is self.job and not origin.is_set():
+                        self._job_event(origin, kind, value)
+                elif origin == self.voice_epoch:
+                    self._voice(kind, value)
         except Exception:
             self.stop()
-            self.post("error", "操作已停止，请重试。")
+            self.post("error", "操作已停止，请检查设置后重试。")
         finally:
             if self.alive:
-                self.root.after(20, self._pump)
+                self.root.after(18, self._pump)
+
+    def _voice(self, kind, value):
+        if kind == "confirm_level":
+            if self.popup:
+                self.popup.level = value
+            return
+        if self.job or self.advanced or self.external:
+            return
+        if kind == "turbo_active":
+            if not self.turbo_busy:
+                self.turbo_status = (
+                    "当前使用 Whisper Turbo" if value else "当前使用 Whisper Base"
+                )
+        elif kind == "command":
+            was_held = self.held
+            self.held = False
+            if self.ui.confirm or self.ui.page == "settings":
+                self.post("error", "请先收起设置，再说一遍。")
+            elif self.options.practice and self.wake and not was_held:
+                self.post("result", "仅试听 · " + value)
+            else:
+                self.submit(value, "按键" if was_held else "唤醒")
+        else:
+            if kind == "partial" and value and not preferences.sensitive(value):
+                self.draft = (value, time.monotonic(), self.actions.plan(value))
+            if kind == "error" and self.wake and not self.ui.state.get("ready"):
+                self.wake = False
+                self.post("wake", False)
+            if (
+                kind == "error"
+                or kind == "status"
+                and str(value).startswith(("未收到", "音频中断", "声纹已"))
+            ):
+                self.held = False
+            self.post(kind, value)
 
     def _invalidate(self):
         self.voice.cancel()
         self.voice_epoch += 1
         self.draft = None
-        for k, v in [("listening", False), ("partial", ""), ("level", 0.0)]:
+        self.held = False
+        for k, v in [("level", 0.0), ("listening", False), ("partial", "")]:
             self.post(k, v)
 
     def _restart(self):
         self._invalidate()
-        if self.has_models:
+        if self.has_models and not self.advanced:
             self.voice.start(self.wake, self.owner)
+
+    def _quiet(self):
+        if self.narration:
+            self.narration.set()
+            self.narration = None
+            if not self.job and not self.external:
+                self.voice.set_busy(False)
+
+    def _speak(self, text):
+        self._quiet()
+        self.voice.set_busy(True)
+        stop = self.narration = threading.Event()
+
+        def read():
+            try:
+                preferences.narrate(text, self.options, stop)
+            except Exception:
+                pass
+            finally:
+                self.events.put(("speech", stop, None))
+
+        worker(read)
 
     def action(self, kind, value=None):
         try:
             self._action(kind, value)
         except (ValueError, OSError) as exc:
             self.post(
-                "error", str(exc) if isinstance(exc, ValueError) else "Windows 无法完成此操作，请检查设置。"
+                "error",
+                str(exc)[:130]
+                if isinstance(exc, ValueError)
+                else "Windows 操作失败，请检查设备或本机权限。",
             )
 
     def _action(self, kind, value):
-        if kind == "quit":
-            self.alive = False
-            self.hotkeys.quit.set()
+        if kind in ("quit", "lock", "emergency"):
+            self.wake = self.vision = False
+            self.post("wake", False)
+            self.post("vision", False)
             self.stop()
             self.voice.stop()
-            self.root.destroy()
+            self.balance_query = None
+            self.post("balance", "")
+            self.close_bridge()
+            self.disconnect()
+            if kind == "quit":
+                self.alive = False
+                self.hotkeys.quit.set()
+                self.root.destroy()
+            elif kind == "emergency":
+                self._restart()
+                self.post("result", "已紧急停止，唤醒、看屏和外部控制均已关闭。")
             return
-        if kind in ("stop", "lock", "escape"):
-            if kind == "escape" and not (self.job or self.ui.state["listening"] or self.draft):
+        if kind in ("escape", "stop"):
+            if kind == "escape" and not (
+                self.job
+                or self.ui.state["listening"]
+                or self.draft
+                or self.external
+                or self.narration
+            ):
                 self._invalidate()
                 return
             self.stop()
-            if kind == "lock":
-                self.wake = False
-                self.post("wake", False)
-                self.vision = False
-                self.post("vision", False)
-                self.voice.stop()
             return
         if kind == "unlock":
             self._restart()
             return
         if kind == "hotkey_error":
-            self.post("error", "快捷键被占用，请用浮窗按钮。")
+            if value:
+                self.options = replace(
+                    self.options, talk=value.talk, panel=value.panel, stop=value.stop
+                )
+                self.options.save(self.data)
+                self.post("shortcuts", value.talk.replace("+", " + "))
+            self.post("error", "快捷键已被占用，请检查更多设置。")
+            return
+        if self.advanced:
+            if kind == "turbo":
+                self._turbo()
+            elif kind == "toggle":
+                self.advanced.win.lift()
+            return
+        if kind == "panel_opened":
+            self._auto_balance()
             return
         if kind == "toggle" and not self.ui.hidden:
             self.ui.toggle()
             return
-        if self.job:
+        if self.job or self.external:
+            return
+        if kind == "advanced":
+            self._quiet()
+            self._invalidate()
+            self.voice.stop()
+            self.ui.hide_for_capture()
+            try:
+                self.advanced = Advanced(self)
+            except Exception:
+                self.ui.restore_after_capture()
+                self._restart()
+                self.post("error", "无法打开更多设置。")
             return
         if kind == "submit":
             self.submit(value)
         elif kind in ("wake", "owner", "enroll", "press", "release"):
+            self._quiet()
             if not self.has_models:
                 self.post("error", "请先在设置里准备语音模型。")
                 return
@@ -276,6 +385,7 @@ class Controller:
                 self.voice.release()
             elif kind == "press":
                 self._invalidate()
+                self.held = True
                 if not self.ui.state.get("ready"):
                     self.voice.start(self.wake, self.owner)
                 self.voice.press()
@@ -296,11 +406,16 @@ class Controller:
                 self.vault.save(value)
             else:
                 self.vault.delete()
+            self.balance_query = None
+            self.last_balance = float("-inf")
+            self.key_epoch += 1
             self.vision = False
             self.post("vision", False)
             self.post("balance", "")
             self.post("has_key", kind == "save_key")
-            self.post("result", "已在本机加密保存" if kind == "save_key" else "已删除本机密钥")
+            self.post(
+                "result", "已在本机加密保存" if kind == "save_key" else "已删除本机密钥"
+            )
         elif kind == "vision":
             if value and not self.vault.path.is_file():
                 self.post("error", "请先保存自己的 DeepSeek API 密钥。")
@@ -308,6 +423,9 @@ class Controller:
             self.vision = bool(value)
             self.post("vision", self.vision)
         elif kind == "balance":
+            if self.balance_query:
+                return
+            self.last_balance = time.monotonic()
             ticket = self._begin("查询余额")
             self._work(ticket, "balance", lambda: cloud.balance(self.vault.read()))
         elif kind == "forget":
@@ -325,146 +443,440 @@ class Controller:
         elif kind == "download":
             if self.has_models:
                 self._restart()
-                self.post("status", "已重新连接本机语音")
             else:
                 self._models(True)
 
+    def _auto_balance(self):
+        if (
+            self.job
+            or self.balance_query
+            or not self.options.automatic_balance
+            or not self.vault.path.is_file()
+            or time.monotonic() - self.last_balance < 60
+        ):
+            return
+        self.last_balance = time.monotonic()
+        query = self.balance_query = object()
+
+        def check():
+            try:
+                value = (
+                    cloud.balance(self.vault.read())
+                    if self.balance_query is query
+                    else ""
+                )
+            except Exception:
+                value = ""
+            self.events.put(("balance", query, value))
+
+        worker(check)
+
     def _begin(self, status):
+        self._quiet()
         self._invalidate()
         self.job = threading.Event()
         self.voice.set_busy(True)
-        for k, v in [("listening", False), ("partial", ""), ("busy", True), ("status", status)]:
-            self.post(k, v)
+        self.post("busy", True)
+        self.post("status", status)
+        self.core.indicator("BUSY")
         return self.job
 
+    def _hide_progress(self):
+        if self.hud_timer is not None:
+            self.root.after_cancel(self.hud_timer)
+            self.hud_timer = None
+        if self.hud:
+            self.hud.destroy()
+            self.hud = None
+            self.root.update_idletasks()
+
+    def _schedule_progress(self, ticket, label):
+        self._hide_progress()
+
+        def show():
+            self.hud_timer = None
+            if (
+                ticket is self.job
+                and not ticket.is_set()
+                and self.ui.hidden
+                and not self.popup
+                and not self.flying
+            ):
+                self.hud = overlay.Progress(
+                    self.root, label, self.stop, self.options.reduced
+                )
+
+        # Skip paint if the local step has already finished.
+        self.hud_timer = self.root.after(140, show)
+
+    def _job_event(self, ticket, kind, value):
+        if kind == "progress":
+            self.post("stage", value)
+        elif kind == "show_progress":
+            self._schedule_progress(ticket, value)
+        elif kind == "hide_progress":
+            _, result, done = value
+            painted = bool(self.hud)
+            self._hide_progress()
+            result.append(True)
+            if painted:
+                self.root.after(55, done.set)
+            else:
+                done.set()
+        elif kind == "approval":
+            self._hide_progress()
+            (title, summary, crop, manual), result, done = value
+            self.core.indicator("LOCK" if manual else "ASK")
+
+            def resolved(ok):
+                self.popup = None
+                self.voice.cancel()
+                self.core.indicator("BUSY")
+                result.append(ok)
+                done.set()
+
+            listen = (
+                not manual
+                and self.options.confirm_voice
+                and self.has_models
+                and not self.owner
+            )
+            seconds = 25 if manual else self.options.countdown
+            self.popup = prompt = overlay.Approval(
+                self.root, title, summary, crop, manual, seconds, resolved, listen
+            )
+            if listen:
+
+                def answer(ok):
+                    self.events.put((ticket, "heard", (prompt, ok)))
+
+                prompt.listening = self.voice.confirm(answer, seconds=seconds)
+        elif kind == "heard":
+            prompt, yes = value
+            if prompt is self.popup:
+                prompt.heard(yes)
+        elif kind == "flight":
+            (step, guide), result, done = value
+
+            def landed():
+                self.flying = None
+                result.append(True)
+                done.set()
+
+            self.flying = overlay.fly(
+                self.root, step, landed, self.options.reduced, guide
+            )
+        elif kind == "pcm":
+            self.finish(ticket, "status", "就绪")
+            if value:
+                self.submit(value, "Core")
+            else:
+                self.post("error", "未听清机芯语音，已取消。")
+        else:
+            self.finish(ticket, kind, value)
+
     def stop(self):
+        self._quiet()
         self._invalidate()
+        self.external = self.core_held = False
         if self.job:
             self.job.set()
             self.finish(self.job, "status", "已停止")
         else:
+            self.voice.set_busy(False)
             self.post("status", "已停止")
+        self.core.indicator("STOP")
 
     def finish(self, ticket, kind, message):
         if self.job is not ticket:
             return
-        if self.popup is not None and self.popup.winfo_exists():
-            self.popup.destroy()
-        self.popup = self.job = None
+        self._hide_progress()
+        for view in (self.popup, self.flying):
+            if view is not None:
+                view.destroy()
+        self.popup = self.flying = self.job = None
+        task, self.task = self.task, None
+        if task:
+            stopped = ticket.is_set() or str(message).startswith(
+                (
+                    "已停止",
+                    "已拒绝",
+                    "已取消",
+                    "已达",
+                    "已阻止",
+                    "活动窗口",
+                    "任务已超时",
+                )
+            )
+            outcome = (
+                "已取消"
+                if stopped
+                else "未完成"
+                if kind == "error"
+                else "已预演"
+                if task.preview
+                else "已完成"
+            )
+            if task.task_id:
+                record = self.mcp_tasks[task.task_id]
+                record.update(
+                    state="stopped"
+                    if stopped
+                    else "error"
+                    if kind == "error"
+                    else "done",
+                    result=str(message)[:500]
+                    if not isinstance(message, dict)
+                    else "已取图",
+                )
+            if self.reply:
+                result, done = self.reply
+                if not done.is_set():
+                    if kind == "result" and not stopped:
+                        result.update(
+                            message
+                            if isinstance(message, dict)
+                            else {"answer": str(message)[:1600]}
+                        )
+                    else:
+                        result["error"] = "未获允许或请求已取消。"
+                    done.set()
+                self.reply = None
+            if isinstance(message, dict):
+                message = "已向 MCP 客户端返回本次截图。"
+            if self.options.keep_history and task.source != "mcp":
+                try:
+                    self.history.add(
+                        task.text,
+                        task.mode,
+                        task.steps,
+                        outcome,
+                        time.monotonic() - task.begin,
+                    )
+                except (ValueError, OSError):
+                    pass
         self.ui.restore_after_capture()
         self.post("busy", False)
+        self.post("stage", "")
         self.post("status", "等待「你好，棱镜」" if self.wake else "就绪")
-        self.post(kind, message)
         self._invalidate()
+        self.post(kind, message)
         self.voice.set_busy(False)
+        if (
+            kind == "result"
+            and task
+            and task.source != "mcp"
+            and self.options.speak
+            and not ticket.is_set()
+        ):
+            self._speak(message)
 
     def _work(self, ticket, kind, fn):
         def run():
             try:
                 if not ticket.is_set():
                     self.events.put((ticket, kind, fn()))
-            except ValueError as e:
-                self.events.put((ticket, "error", str(e)[:140]))
+            except ValueError as exc:
+                self.events.put((ticket, "error", str(exc)[:160]))
             except Exception:
-                self.events.put((ticket, "error", "操作未完成，请检查目标应用。"))
+                self.events.put((ticket, "error", "操作未完成，请检查目标窗口和设备。"))
 
-        threading.Thread(target=run, daemon=True).start()
+        worker(run)
 
-    def submit(self, text):
-        if self.job or not desktop.unlocked() or not isinstance(text, str) or not text.strip():
-            return
+    def submit(self, text, source="文字", mode=None, request=None):
+        if (
+            self.job
+            or self.external
+            or self.advanced
+            or not desktop.unlocked()
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            return None
         text = text.strip()
-        if len(text) > 280 or not text.isprintable() or restricted(text):
-            self.post("error", NO_AUTOMATION)
-            return
+        if request is None and not agent.can_plan(text, self.actions, self.vision):
+            self.post(
+                "error", "无法安全解析整条指令。请明确目标，或按需在设置中启用看屏。"
+            )
+            return None
         draft = self.draft
         plan = (
             draft[2]
             if draft and text == draft[0] and time.monotonic() - draft[1] < 3
             else self.actions.plan(text)
         )
-        if plan and plan.kind == "blocked":
-            self.post("error", plan.label)
-            return
-        if plan is None and not (self.vision and cloud.intent(text)):
-            self.post("error", "未匹配到本地指令。试试“打开记事本”或“向下滚动”。")
-            return
-        direct = plan and plan.kind not in ("key", "scroll", "click")
         ticket = self._begin("正在处理")
-        if direct:
-            self._work(ticket, "result", lambda: self.actions.execute(plan, ticket))
-            return
-        self.ui.hide_for_capture()
-        self.root.after(165, lambda: self._target(ticket, plan, text))
+        self.task = task = Task(
+            self, ticket, text, mode or self.options.mode, source, request
+        )
+        instant = plan and plan.kind in LAUNCH and source != "mcp" and not self.target
+        if instant:
+            self._work(ticket, "result", task.run)
+        else:
+            self.ui.hide_for_capture()
+            self.root.after(120, lambda: self._target(ticket, plan, text))
+        return task
 
     def _target(self, ticket, plan, text):
-        if self.job is not ticket or ticket.is_set():
-            return
-        front = desktop.foreground()
-        if not front or not desktop.unlocked():
-            self.finish(ticket, "error", "请先切换到目标窗口。")
-            return
-        if plan and plan.kind in ("scroll", "key"):
+        if self.job is ticket and not ticket.is_set() and self.task:
+            self.task.show_progress("正在处理")
+            self._work(ticket, "result", self.task.run)
 
-            def local():
-                if desktop.foreground() != front:
-                    raise ValueError("窗口已经切换，操作取消。")
-                return self.actions.execute(plan, ticket)
+    def disconnect(self):
+        if self.core_held or self.external:
+            self.stop()
+        self.core.disconnect()
 
-            self._work(ticket, "result", local)
+    def _hardware(self, kind, value):
+        if kind in ("stop", "cancel", "disconnect"):
+            if kind == "stop" or self.core_held or self.external:
+                self.stop()
             return
-
-        def target():
-            if plan:
-                x, y = cursor_position()
-                proposal = cloud.Proposal("double" if plan.count == 2 else "click", "鼠标位置", x, y)
-                preview = desktop.preview(x, y)
-            else:
-                if not self.vision or ticket.is_set() or not cloud.intent(text):
-                    raise ValueError("未启用看屏。")
-                key = self.vault.read()
-                image = desktop.capture()
-                if ticket.is_set() or desktop.foreground() != front or not desktop.unlocked():
-                    raise ValueError("窗口已切换。")
-                self.events.put((ticket, "pending", None))
-                proposal = cloud.locate(key, text, image)
-                x, y = proposal.x, proposal.y
-                preview = image.crop((x - 135, y - 63, x + 135, y + 63))
-            return front, preview, proposal
-
-        self._work(ticket, "confirm", target)
-
-    def _ask(self, ticket, front, image, proposal):
-        if proposal.kind == "answer":
-            self.finish(ticket, "result", proposal.label)
+        if (
+            self.job
+            or self.advanced
+            or self.ui.confirm
+            or self.ui.page == "settings"
+            or not self.core.session
+            or not self.core.session.enabled
+            or not desktop.unlocked()
+        ):
+            if self.core_held and kind in ("audio", "release"):
+                self.stop()
             return
-        if restricted(proposal.label):
-            self.finish(ticket, "error", NO_AUTOMATION)
-            return
-        x, y = proposal.x, proposal.y
-        if desktop.foreground() != front:
-            self.finish(ticket, "error", "前台窗口已变化，已取消。")
-            return
-
-        def reply(yes):
-            if self.job is not ticket:
+        if kind == "start":
+            if not self.has_models or self.ui.state["listening"]:
                 return
-            if not yes:
-                self.finish(ticket, "status", "已取消")
+            self._quiet()
+            self.core_held = True
+            if value:
+                self._invalidate()
+                self.external = True
+                self.voice.set_busy(True)
+                self.post("listening", True)
+                self.post("status", "正在使用 Core 麦克风")
             else:
-                self.root.after(210, lambda: self._work(ticket, "result", perform))
+                self.action("press")
+        elif kind == "level" and self.external:
+            self.post("level", value)
+        elif kind == "audio" and self.core_held and self.external:
+            self.core_held = self.external = False
+            if len(value) > 32000 * CORE_MAX_SECONDS:
+                self.stop()
+                self.post(
+                    "error", f"请在 {CORE_MAX_SECONDS} 秒内说完，已取消过长音频。"
+                )
+                return
+            ticket = self._begin("机芯语音识别中")
+            self._work(ticket, "pcm", lambda: self.voice.transcribe_pcm(value))
+        elif kind == "release" and self.core_held:
+            self.core_held = False
+            self.action("release")
+        elif kind == "touch":
+            if self.ui.page == "mini":
+                self.ui.toggle()
+        elif kind == "turn":
+            turn, direction = value
+            if turn == "系统音量":
+                desktop.volume(direction)
+            elif (
+                turn == "滚动页面"
+                and self.options.mode == "drive"
+                and desktop.safe_context(self.target)
+            ):
+                pt = cursor_position()
+                if desktop.contains_path(self.target, *pt):
+                    scroll_at(*pt, -120 * direction)
 
-        def perform():
-            if desktop.foreground() != front or not desktop.unchanged(image, desktop.preview(x, y)):
-                raise ValueError("目标区域变化，已取消。")
-            if ticket.is_set() or desktop.foreground() != front:
-                raise ValueError("目标窗口变化，已取消。")
-            if proposal.kind in ("up", "down"):
-                scroll_at(x, y, 360 if proposal.kind == "up" else -360)
+    def close_bridge(self):
+        if self.task and self.task.source == "mcp":
+            self.stop()
+        self.bridge.close()
+        self.mcp_tasks.clear()
+        self.mcp_mode = "dry-run"
+
+    def _mcp(self, listener, name, args, response, done):
+        if done.is_set():
+            return
+        waiting = False
+        try:
+            if (
+                not self.bridge.active
+                or listener is not self.bridge.listener
+                or not desktop.unlocked()
+            ):
+                raise ValueError("连接已关闭。")
+            op = name.removeprefix("freefall_")
+            if op == "stop":
+                self.stop()
+                response.update(stopped=True)
+                return
+            if op == "tasks":
+                response["tasks"] = list(self.mcp_tasks.values())[-32:]
+                return
+            if op == "task_status":
+                response.update(
+                    self.mcp_tasks.get(args["id"], {"error": "任务不存在。"})
+                )
+                return
+            if (
+                self.job
+                or self.advanced
+                or self.ui.confirm
+                or self.ui.page == "settings"
+                or self.ui.state["listening"]
+            ):
+                raise ValueError("请先结束当前操作并收起设置。")
+            mode = args.get("mode") or self.mcp_mode
+            if mode != self.options.mode and mode not in ("guide", "dry-run"):
+                raise ValueError("只有本机用户能在更多设置里授予控制模式。")
+            if op == "set_mode":
+                self.mcp_mode = mode
+                response["mode"] = mode
+                return
+            request = None
+            if op == "observe":
+                text = "请求一张当前范围截图"
+                request = ("observe", None)
+            elif op == "decide":
+                if not self.vision:
+                    raise ValueError("请先启用看屏。")
+                text = "看看屏幕，回答以下问题，不执行操作 " + json.dumps(
+                    args["questions"], ensure_ascii=False
+                )
+                mode = "guide"
+                request = ("decide", None)
+            elif op == "act":
+                request = ("steps", parse_lines(args["lines"]))
+                text = f"客户端申请 {len(request[1])} 步操作，每步单独确认。"
+            elif op == "point":
+                if not self.vision:
+                    raise ValueError("请先启用看屏。")
+                mode = "guide"
+                text = "点击" + args["instruction"]
+            elif op == "run_task":
+                text = args["text"]
             else:
-                click_at(x, y)
-            if proposal.kind == "double" and not ticket.is_set() and desktop.foreground() == front:
-                click_at(x, y)
-            return "已发送本次操作"
-
-        self.popup = confirmation(self.root, proposal, image, reply)
+                raise ValueError("未知请求。")
+            task = self.submit(text, "mcp", mode, request)
+            if not task:
+                raise ValueError("指令被拒绝，请检查模式和任务。")
+            self.mcp_number += 1
+            task.task_id = self.mcp_number
+            if len(self.mcp_tasks) >= 32:
+                self.mcp_tasks.pop(next(iter(self.mcp_tasks)))
+            self.mcp_tasks[self.mcp_number] = {
+                "task_id": self.mcp_number,
+                "state": "waiting",
+                "mode": mode,
+            }
+            if op in ("observe", "decide"):
+                self.reply = (response, done)
+                waiting = True
+            else:
+                response.update(self.mcp_tasks[self.mcp_number])
+        except Exception:
+            response["error"] = "请求未执行。请检查连接、窗口、指令及本机授权。"
+        finally:
+            if not waiting:
+                done.set()

@@ -90,6 +90,51 @@ class CloudTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cloud.parse("看看屏幕上有什么", sample, (800, 600))
 
+    def test_planner_schema_is_closed(self):
+        obj = dict(kind="drag", x=0, y=999, x2=999, y2=0, label="移动", done=True, risk="ordinary")
+        step = cloud.parse_step(obj, (100, 200))
+        self.assertEqual((step.x, step.y, step.x2, step.y2), (0, 199, 99, 0))
+        self.assertTrue(step.done)
+        for change in (
+            dict(kind="run"),
+            dict(risk="none"),
+            dict(done=1),
+            dict(value="evil"),
+            dict(x2=None),
+            dict(x2=1000),
+            dict(y=True),
+        ):
+            with self.assertRaises(ValueError):
+                cloud.parse_step(obj | change, (100, 200))
+        with self.assertRaises(ValueError):
+            cloud.parse_step(dict(kind="key", value="win+r", label="运行"), (100, 200))
+
+    def test_observation_is_only_one_frame_with_bounded_context(self):
+        suggestion = {"kind": "key", "label": "回车", "value": "enter", "done": True, "risk": "manual"}
+        self.response.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": json.dumps(suggestion)}}]}
+        ).encode()
+        previous = [{"kind": "click"}] * 30
+        p = cloud.propose(self.value, "搜索蓝天", Image.new("RGB", (64, 64)), previous, "简体中文")
+        self.assertEqual(p.risk, "manual")
+        body = json.loads(self.connection.request.call_args.kwargs["body"])
+        self.assertEqual(len(body["messages"]), 2)
+        content = body["messages"][-1]["content"]
+        self.assertEqual([item["type"] for item in content], ["text", "image_url"])
+        self.assertEqual(len(json.loads(content[0]["text"])["completed"]), 12)
+
+    def test_public_site_lookup_is_text_only(self):
+        for host in ("127.0.0.1", "file:///a", "x.local", "evil.com?key=z", "www.notion.com"):
+            self.response.read.return_value = json.dumps(
+                {"choices": [{"message": {"content": json.dumps({"host": host})}}]}
+            ).encode()
+            if host == "www.notion.com":
+                self.assertEqual(cloud.website(self.value, "notion"), host)
+            else:
+                with self.assertRaises(ValueError):
+                    cloud.website(self.value, "notion")
+            self.assertNotIn(b"image_url", self.connection.request.call_args.kwargs["body"])
+
     def test_no_seed_and_no_plaintext_fallback(self):
         with tempfile.TemporaryDirectory() as home:
             store = vault.Vault(Path(home))

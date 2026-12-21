@@ -7,20 +7,26 @@ importing this module.
 """
 from __future__ import annotations
 
-from collections import deque
-from contextlib import contextmanager
 import math
-from pathlib import Path
 import queue
 import re
 import tempfile
 import threading
 import time
-from typing import Callable
+from collections import deque
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
+from .models import turbo_ready
+
 RATE = 16000
+# One Whisper context is 30 s. Reserve time for front/back padding and
+# decoder tail. Never truncate longer recordings, including a late retraction.
+CORE_MAX_SECONDS = 26
 FRAME = 320  # 20 ms
 KEYWORDS = Path(__file__).resolve().parent.parent / "assets" / "keywords.txt"
 _PUNCT = "，。！, .!、?？：:；;　"
@@ -101,31 +107,69 @@ class SpeechModels:
     def __init__(self, models: Path):
         self.root = Path(models)
         self.asr = self.kws = self.speaker = None
+        self.turbo_active = False
+        self._selection = None
+        self._base = None
 
-    def load(self, wake: bool = False, speaker: bool = False):
+    def _files(self, folder, names):
+        paths = {n: self.root / folder / (n + (".txt" if n == "tokens" else ".onnx"))
+                 for n in names}
+        if not all(p.is_file() and p.stat().st_size for p in paths.values()):
+            raise VoiceError("本机语音模型不完整，请先安装模型")
+        return {n: str(p) for n, p in paths.items()}
+
+    def _recognizer(self, turbo):
         import sherpa_onnx as sh
 
-        def files(folder, names):
-            paths = {n: self.root / folder / (n + (".txt" if n == "tokens" else ".onnx"))
-                     for n in names}
-            if not all(p.is_file() and p.stat().st_size for p in paths.values()):
-                raise VoiceError("本机语音模型不完整，请先安装模型")
-            return {n: str(p) for n, p in paths.items()}
+        files = self._files("turbo" if turbo else "whisper", ["encoder", "decoder", "tokens"])
+        model = sh.OfflineRecognizer.from_whisper(
+            **files, language="zh", task="transcribe", num_threads=4 if turbo else 3,
+            tail_paddings=180 if turbo else 60, enable_segment_timestamps=turbo)
+        # Load weights and allocate the first inference buffers while idle.
+        # Never ask for microphone access here or publish this dummy decode.
+        self._decode(model, np.zeros(RATE, dtype=np.float32))
+        return model
 
+    def _load_asr(self, turbo):
+        # A completed download can replace an earlier fallback. Avoid hashing
+        # a gigabyte every time the microphone is reopened.
+        try:
+            revision = (self.root / "turbo").stat().st_mtime_ns if turbo else None
+        except OSError:
+            revision = None
+        selection = (bool(turbo), revision)
+        if self._selection == selection and self.asr is not None:
+            return
+        self.asr = None
+        self.turbo_active = False
+        if turbo and revision is not None and turbo_ready(self.root):
+            try:
+                self.asr = self._recognizer(True)
+                self.turbo_active = True
+            except (RuntimeError, ValueError, OSError, MemoryError, VoiceError):
+                # Unsupported hardware or an allocation failure must leave
+                # the original offline recognizer usable.
+                self.asr = None
         if self.asr is None:
-            self.asr = sh.OfflineRecognizer.from_whisper(
-                **files("whisper", ["encoder", "decoder", "tokens"]),
-                language="zh", task="transcribe", num_threads=3, tail_paddings=60)
+            if self._base is None:
+                self._base = self._recognizer(False)
+            self.asr = self._base
+        self._selection = selection
+
+    def load(self, wake: bool = False, speaker: bool = False, turbo: bool = True):
+        import sherpa_onnx as sh
+
+        self._load_asr(turbo)
         if wake and self.kws is None:
             if not KEYWORDS.is_file():
                 raise VoiceError("缺少唤醒词文件")
             self.kws = sh.KeywordSpotter(
-                **files("kws", ["encoder", "decoder", "joiner", "tokens"]),
+                **self._files("kws", ["encoder", "decoder", "joiner", "tokens"]),
                 keywords_file=str(KEYWORDS), num_threads=1, keywords_score=1.5,
                 keywords_threshold=.27, max_active_paths=10, num_trailing_blanks=1)
         if speaker and self.speaker is None:
             config = sh.SpeakerEmbeddingExtractorConfig(
-                model=files("speaker", ["campplus"])["campplus"], num_threads=2)
+                model=self._files("speaker", ["campplus"])["campplus"], num_threads=2)
             if not config.validate():
                 raise VoiceError("本机声纹模型不可用")
             self.speaker = sh.SpeakerEmbeddingExtractor(config)
@@ -147,11 +191,32 @@ class SpeechModels:
                 return (300 - 40 * ((phase + 2) % 4)) // 20
         return None
 
-    def decode(self, pcm):
-        stream = self.asr.create_stream()
+    @staticmethod
+    def _decode(model, pcm):
+        stream = model.create_stream()
         stream.accept_waveform(RATE, pcm)
-        self.asr.decode_stream(stream)
+        model.decode_stream(stream)
         return stream.result.text.strip()
+
+    def decode(self, pcm):
+        text = self._decode(self.asr, pcm)
+        if self.turbo_active:
+            # Some short clips hit the token limit while repeating a prefix.
+            # Re-decode the original audio rather than dispatch a broken loop.
+            compact = re.sub(r"[，。,.！!、?？：:；;\s]+", "", text)
+            if re.search(r"取消|算了|不用了|别执行|不要执行", compact.translate(_CONTROLS)):
+                return ""
+            if (re.match(r"^(.{2,40})\1", compact) or compact.count("你好") > 1
+                    or any(compact.endswith(compact[:n]) for n in range(2, min(40, len(compact)//2) + 1))):
+                return self.decode_answer(pcm)
+        return text
+
+    def decode_answer(self, pcm):
+        # A short yes/no utterance uses the same small local model regardless
+        # of command settings. Never apply command corrections to an answer.
+        if self._base is None:
+            self._base = self._recognizer(False)
+        return self._decode(self._base, pcm)
 
     def embed(self, pcm):
         if len(pcm) < RATE // 2 or not np.isfinite(pcm).all() or (np.abs(pcm) > .999).mean() > .05:
@@ -184,7 +249,7 @@ class _Preview:
                 self.cache = (pcm, text)
                 if text:
                     self.publish(text)
-            except Exception:
+            except Exception:  # noqa: BLE001 - worker boundary
                 # Speculation is optional. The final pass reports real failures.
                 self.cache = None
 
@@ -206,8 +271,23 @@ class _InputFailure(VoiceError):
     pass
 
 
+def list_inputs() -> list[tuple[int, str]]:
+    """Enumerate microphones without opening any stream. Use None for default."""
+    try:
+        import sounddevice as sd
+    except (ImportError, OSError):
+        return []
+    try:
+        hosts = sd.query_hostapis()
+        return [(index, f"{device['name']} · {hosts[device['hostapi']]['name']}")
+                for index, device in enumerate(sd.query_devices())
+                if device["max_input_channels"] > 0]
+    except (sd.PortAudioError, OSError, RuntimeError, ValueError, IndexError, KeyError):
+        return []
+
+
 @contextmanager
-def _microphone():
+def _microphone(device: int | None = None):
     """The PortAudio callback never invokes the UI, runs inference or waits."""
     import sounddevice as sd
 
@@ -231,12 +311,68 @@ def _microphone():
         except queue.Empty:
             return None
 
+    def drain():
+        # A hotkey release can arrive while the consumer is behind. Include
+        # queued audio, especially an already spoken cancellation, in the
+        # final clip. Never wait here for audio recorded after release.
+        return [fifo.get_nowait() for _ in range(fifo.qsize())]
+
+    read.drain = drain
     try:
+        info = sd.query_devices(device, "input")
+        host = sd.query_hostapis(info["hostapi"])["name"]
+        # The Windows shared mixer commonly runs at 48 kHz. Request its
+        # converter only for WASAPI. The recognizer still receives 16 kHz.
+        settings = sd.WasapiSettings(auto_convert=True) if "WASAPI" in host.upper() else None
         with sd.InputStream(samplerate=RATE, blocksize=FRAME, channels=1, dtype="float32",
-                            callback=callback):
+                            callback=callback, device=device, extra_settings=settings):
             yield read
+            if dropped.is_set():
+                raise _InputFailure("麦克风数据不完整，本轮已取消")
     except sd.PortAudioError:
         raise _InputFailure("无法打开麦克风，请检查 Windows 输入设备和麦克风权限") from None
+
+
+@dataclass
+class _Request:
+    """One non-command operation on the same exclusive model worker."""
+    deadline: float
+    callback: Callable[[bool | None], None] | None = None
+    pcm: bytes = b""
+    done: threading.Event = field(default_factory=threading.Event)
+    text: str = ""
+
+
+def _decision(text: str) -> bool | None:
+    # Only a complete two-character answer is eligible. In particular, no
+    # homophones, "don't execute", questions, partials, or appended commands.
+    match = re.fullmatch(r"(执行|執行|取消)[。！!.]?", text.strip(" "))
+    if match:
+        return match[1] != "取消"
+    return None
+
+
+def _answer_clip(frames):
+    """Reject stationary noise, clipped input and short transients before ASR."""
+    blocks = np.stack(frames)
+    energy = np.std(blocks, axis=1)
+    active = np.flatnonzero(energy >= .009)
+    if not 6 <= len(active) <= 80:
+        return None
+    first, end = int(active[0]), int(active[-1]) + 1
+    if first < 5 or end - first > 95 or np.any(np.abs(blocks) >= .999):
+        return None
+    if np.max(energy[active]) < 1.35 * np.min(energy[active]):
+        return None
+    # A clear, changing speech band distinguishes speech from flat broadband
+    # noise, DC offsets and steady tones. Uncertain input stays manual.
+    spectrum = np.abs(np.fft.rfft(blocks[active] * np.hanning(FRAME))) ** 2
+    power = spectrum.sum(axis=0)
+    if power[2:77].sum() < .55 * power.sum() or power.max() > .40 * power.sum():
+        return None
+    # Preserve quiet lead-in, including a possible soft negative, rather than
+    # slicing from the loud verb. A new utterance gets a new stream.
+    return np.pad(blocks[:end + 29].reshape(-1), (max(0, 37 - first) * FRAME, 0))
 
 
 class VoiceEngine:
@@ -251,6 +387,9 @@ class VoiceEngine:
         self._generation = 0
         self._worker = None
         self._samples = []
+        self._turbo = True
+        self._device = None
+        self._request: _Request | None = None
         self._started = self._busy = self._wake = self._owner = False
         self._manual = self._learning = self._released = False
 
@@ -265,11 +404,16 @@ class VoiceEngine:
                 raise ValueError()
             clear = unprotect(self._file.read_bytes())
             return _unit(np.frombuffer(clear, dtype="<f4"))
-        except Exception:
+        except (OSError, ValueError, VoiceError):
             raise VoiceError("无法读取声纹，未开启本人唤醒。请检查或重新录入") from None
 
     def _revoke(self):
         self._generation += 1
+        if self._request is not None:
+            if self._request.callback is not None:
+                self.emit("confirm_level", 0.0)
+            self._request.done.set()
+            self._request = None
         self._manual = self._learning = self._released = False
         self.emit("listening", False)
         self.emit("partial", "")
@@ -280,6 +424,62 @@ class VoiceEngine:
         if self._worker is None:
             self._worker = threading.Thread(target=self._run, name="Prism voice", daemon=True)
             self._worker.start()
+
+    def set_turbo(self, value: bool):
+        """Select installed Turbo weights, falling back to offline Base."""
+        with self._cv:
+            self._turbo = bool(value)
+            self._revoke()
+            if self._started:
+                self.emit("ready", False)
+
+    def set_device(self, device: int | None):
+        if device is not None and (type(device) is not int or device < 0):
+            raise ValueError("麦克风编号无效")
+        with self._cv:
+            if self._device != device:
+                self._device = device
+                self._revoke()
+
+    def _input(self):
+        return _microphone() if self._device is None else _microphone(self._device)
+
+    def confirm(self, callback: Callable[[bool | None], None], seconds: float = 10.0) -> bool:
+        """Start one fresh ordinary confirmation while commands are suspended.
+
+        Only the controller may designate an ordinary, non-sensitive operation.
+        The receiver must enqueue the result and recheck the prompt and focus.
+        Revoked requests do not call back. An ambiguous answer returns None.
+        """
+        with self._cv:
+            if (not self._started or not self._busy or self._owner or self._request is not None
+                    or not callable(callback) or not math.isfinite(seconds) or seconds < 2):
+                return False
+            self._revoke()
+            self._request = _Request(time.monotonic() + min(10.0, seconds), callback=callback)
+            self._ensure_worker()
+            return True
+
+    def transcribe_pcm(self, raw: bytes) -> str:
+        """Decode one complete 16 kHz mono PCM16LE Core press on a caller thread.
+
+        This blocking call does not emit commands. The controller owns the
+        physical button session and must discard stale results after release.
+        """
+        if not isinstance(raw, bytes) or len(raw) % 2 or not 16 * FRAME <= len(raw) <= 2 * RATE * CORE_MAX_SECONDS:
+            return ""
+        with self._cv:
+            if not self._started or not self._busy or self._request is not None:
+                return ""
+            self._revoke()
+            task = self._request = _Request(time.monotonic() + 30, pcm=raw)
+            self._ensure_worker()
+        if not task.done.wait(30):
+            with self._cv:
+                if self._request is task:
+                    self._revoke()
+            return ""
+        return task.text
 
     def start(self, wake: bool, owner: bool = False):
         with self._cv:
@@ -382,22 +582,28 @@ class VoiceEngine:
                 if not (self._started or self._learning):
                     self._worker = None
                     return
-                if self._busy:
+                task = self._request
+                if self._busy and task is None:
                     self._cv.wait()
                     continue
                 gen = self._generation
+                turbo = self._turbo
                 learning, manual = self._learning, self._manual
                 wake = self._wake and not (learning or manual)
                 owner = wake and self._owner
+            if task is not None:
+                self._process_request(models, gen, task, turbo)
+                continue
             try:
                 ref = self._reference() if owner else None
-                models.load(wake=wake, speaker=learning or owner)
+                models.load(wake=wake, speaker=learning or owner, turbo=turbo)
                 with self._cv:
                     if gen != self._generation:
                         continue
+                    self.emit("turbo_active", bool(models.turbo_active))
                     self.emit("ready", True)
                     if not (manual or learning or wake):
-                        self._cv.wait_for(lambda: gen != self._generation)
+                        self._cv.wait_for(lambda gen=gen: gen != self._generation)
                         continue
                 value = self._record(models, gen, wake, learning, ref)
                 with self._cv:
@@ -413,7 +619,7 @@ class VoiceEngine:
                             self.emit("status", "未收到明确指令或已取消")
             except _Cancelled:
                 continue
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - worker boundary
                 with self._cv:
                     if gen != self._generation:
                         continue
@@ -436,6 +642,78 @@ class VoiceEngine:
                     self.emit("error", str(exc) if isinstance(exc, VoiceError)
                               else "本机语音启动失败，请检查模型、依赖和输入设备")
 
+    def _process_request(self, models, gen, task, turbo):
+        result = None
+        try:
+            models.load(turbo=turbo)
+            with self._cv:
+                if gen != self._generation:
+                    return
+            if time.monotonic() < task.deadline:
+                if task.callback is not None:
+                    result = self._listen_for_answer(models, gen, task.deadline)
+                else:
+                    pcm = np.frombuffer(task.pcm, dtype="<i2").astype(np.float32) / 32768.0
+                    clip = _manual_pcm(pcm)
+                    result = command_text(models.decode(clip), wake=False)
+        except Exception:  # noqa: BLE001 - fail closed on native input/ASR errors
+            # No retry or fallback from a faulty prompt stream to ordinary
+            # commands. A lost block, model error or ambiguous answer stays inert.
+            result = None
+        with self._cv:
+            if gen != self._generation or self._request is not task:
+                return
+            if time.monotonic() >= task.deadline:
+                result = None
+            if task.callback is None:
+                task.text = result or ""
+            self._revoke()
+            if task.callback is not None:
+                try:
+                    task.callback(result)
+                except Exception:  # noqa: BLE001 - never replay a GUI callback
+                    return
+
+    def _listen_for_answer(self, models, gen, deadline):
+        # A separate stream means no buffered command can become a response.
+        # Consume at most one phrase. Never try again after a clipped "不".
+        leading = deque(maxlen=37)
+        frames = []
+        quiet = total = 0
+        with self._input() as read:
+            while time.monotonic() < deadline and total < 500:
+                with self._cv:
+                    if self._generation != gen:
+                        raise _Cancelled()
+                frame = read()
+                if frame is None:
+                    continue
+                if len(frame) != FRAME or not np.isfinite(frame).all():
+                    return None
+                total += 1
+                rms = float(np.std(frame))
+                self._send(gen, "confirm_level", min(1.0, math.sqrt(rms * 6)))
+                if not frames:
+                    if rms < .009:
+                        leading.append(frame)
+                        continue
+                    if len(leading) < 5:
+                        return None
+                    frames.extend(leading)
+                frames.append(frame)
+                quiet = quiet + 1 if rms < .009 else 0
+                if quiet >= 34:
+                    break
+                if len(frames) >= 200:
+                    return None
+            else:
+                return None
+        self._send(gen, "confirm_level", 0.0)
+        clip = _answer_clip(frames)
+        if clip is None or time.monotonic() >= deadline:
+            return None
+        return _decision(models.decode_answer(clip))
+
     def _record(self, models, gen, wake, learning, ref):
         """One utterance per stream. A failed or missing block cancels it."""
         def send(kind, value):
@@ -452,10 +730,12 @@ class VoiceEngine:
         floor, threshold = .001, .004
         silence = spoken = 0
         trigger = None if wake else 0
-        next_preview = 28
+        next_preview = 46 if models.turbo_active else 23
+        hints = 0
+        ambient = []
         last = time.monotonic()
         try:
-            with _microphone() as read:
+            with self._input() as read:
                 if learning:
                     send("status", f"录入第 {len(self._samples)+1} 句，请朗读完整句子后停顿一秒")
                 if not wake:
@@ -466,6 +746,18 @@ class VoiceEngine:
                         if self._generation != gen:
                             raise _Cancelled()
                         if self._released:
+                            buffered = getattr(read, "drain", list)()
+                            for block in buffered:
+                                if len(block) != FRAME or not np.isfinite(block).all():
+                                    raise _InputFailure("收到无效的音频帧")
+                                frames.append(block)
+                                if np.std(block) > threshold:
+                                    silence = 0
+                                    spoken += 1
+                                else:
+                                    silence += 1
+                            if len(frames) >= 1000:
+                                raise _Rejected("收音超时，本轮已取消")
                             if spoken < 8:
                                 raise _Rejected("语音太短，已取消")
                             break
@@ -504,6 +796,12 @@ class VoiceEngine:
                                 silence += 1
                         continue
                     frames.append(frame)
+                    if learning and len(frames) <= 30:
+                        # Estimate background from the quietest 15% of the
+                        # initial 600 ms, then freeze before the main phrase.
+                        ambient.append(rms)
+                        floor = sorted(ambient)[(len(ambient) - 1) * 15 // 100]
+                        threshold = max(.004, min(.028, 2.15 * floor))
                     if len(frames) % 2 == 0:
                         send("level", min(1.0, math.sqrt(rms * 6)))
                     if rms > threshold:
@@ -523,11 +821,23 @@ class VoiceEngine:
                     if spoken < 8:
                         continue
                     if ref is None:
-                        if not silence and spoken >= next_preview and next_preview < 200:
+                        if not silence and spoken >= next_preview and hints < 4:
+                            hints += 1
                             predictor.try_decode(_utterance(frames, 0, manual=not wake))
-                            next_preview = spoken + 45
+                            next_preview = spoken + (55 if models.turbo_active else 32)
                         if silence == 9:
                             predictor.try_decode(_utterance(frames, silence, manual=not wake))
+                    elif silence == 9:
+                        # A matching wake word alone cannot expose someone
+                        # else's command. Verify the command at the first
+                        # pause, then independently verify again at commit.
+                        try:
+                            self._verify(models, ref, _command_frames(frames, trigger, threshold),
+                                         threshold, .70)
+                        except _Rejected:
+                            pass
+                        else:
+                            predictor.try_decode(_utterance(frames, silence))
                     if wake and silence >= (26 if spoken >= 20 else 38):
                         break
             # Keep Escape available through final verification and decoding.
@@ -541,7 +851,7 @@ class VoiceEngine:
                 except VoiceError as exc:
                     raise _Rejected(str(exc)) from exc
             if ref is not None:
-                self._verify(models, ref, frames[trigger+4:], threshold, .70)
+                self._verify(models, ref, _command_frames(frames, trigger, threshold), threshold, .70)
             text = predictor.finish(_utterance(frames, silence, manual=not wake))
             return command_text(text, wake)
         finally:
@@ -563,6 +873,21 @@ class _Rejected(VoiceError):
     """A rejected utterance is recoverable, unlike a broken voice model."""
 
 
+def _command_frames(frames, trigger, threshold):
+    # Exclude any residual keyword vowel before a short post-wake pause.
+    start, gap = trigger + 4, 0
+    for index in range(trigger, min(len(frames), trigger + 24)):
+        gap = gap + 1 if np.std(frames[index]) <= threshold else 0
+        if gap >= 5:
+            start = index + 1
+    return frames[start:]
+
+
+def _manual_pcm(pcm):
+    voice = _voiced(pcm, .004, 8)
+    return np.pad(voice, (35 * FRAME, 27 * FRAME))
+
+
 def _utterance(frames, quiet, manual=False):
     # Equal content at the 180 ms prediction point and the 520 ms endpoint.
     # Resumed syllables change the byte sequence and force a fresh decode.
@@ -571,6 +896,5 @@ def _utterance(frames, quiet, manual=False):
     if manual:
         # Stabilize short hotkey clips. Start/end padding should not depend
         # on how far ahead of the first syllable the key was pressed.
-        pcm = _voiced(pcm, .004, 8)
-        return np.pad(pcm, (35 * FRAME, 27 * FRAME))
+        return _manual_pcm(pcm)
     return np.pad(pcm, (0, 20 * FRAME))

@@ -1,14 +1,15 @@
 """Simulated Windows targets. Never start programs, touch the live desktop, or use DNS."""
+
 from __future__ import annotations
 
 import ctypes
 import json
 import os
-from pathlib import Path
 import tempfile
-from threading import Event
 import unittest
-from unittest.mock import patch, call
+from pathlib import Path
+from threading import Event
+from unittest.mock import call, patch
 
 from prism import actions as a
 
@@ -34,23 +35,36 @@ class ActionsTests(unittest.TestCase):
 
     def test_spoken_launch_and_folders(self):
         for text, app in [
-            ("打开我的微信", "微信"), ("请帮我打开一下我的计算器。", "计算器"),
-            ("打开企业微信", "企业微信"), ("打开我的腾讯会议", "腾讯会议"),
-            ("打開飛書", "飞书"), ("切换到 QQ", "QQ"), ("打开谷歌浏览器", "Chrome"),
-            ("启动 Microsoft Edge", "Edge"), ("打开我的浏览器", "浏览器"),
-            ("open WeChat", "微信"), ("打开记事本", "记事本"), ("打开设置", "设置"),
+            ("打开我的微信", "微信"),
+            ("请帮我打开一下我的计算器。", "计算器"),
+            ("打开企业微信", "企业微信"),
+            ("打开我的腾讯会议", "腾讯会议"),
+            ("打開飛書", "飞书"),
+            ("切换到 QQ", "QQ"),
+            ("打开谷歌浏览器", "Chrome"),
+            ("启动 Microsoft Edge", "Edge"),
+            ("打开我的浏览器", "浏览器"),
+            ("open WeChat", "微信"),
+            ("打开记事本", "记事本"),
+            ("打开设置", "设置"),
         ]:
             self.plan(text, "app", app)
         for text, name in [
-            ("打开我的下载文件夹", "下载"), ("打开我的文稿", "文档"), ("打开桌面", "桌面"),
-            ("打开我的桌面文件夹", "桌面"), ("打开图片文件夹", "图片"), ("打开视频文件夹", "视频"),
+            ("打开我的下载文件夹", "下载"),
+            ("打开我的文稿", "文档"),
+            ("打开桌面", "桌面"),
+            ("打开我的桌面文件夹", "桌面"),
+            ("打开图片文件夹", "图片"),
+            ("打开视频文件夹", "视频"),
         ]:
             self.plan(text, "folder", name)
         self.assertFalse(self.private.exists())
 
     def test_no_remote_effects_until_commit(self):
-        with patch.object(a.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("1.1.1.1", 443))]) as dns, \
-                patch.object(os, "startfile", create=True) as start:
+        with (
+            patch.object(a.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("1.1.1.1", 443))]) as dns,
+            patch.object(os, "startfile", create=True) as start,
+        ):
             self.plan("打开我的浏览器，然后打开抖音", "site", "www.douyin.com")
             self.plan("打开油管", "site", "www.youtube.com")
             self.plan("打开 YouTube", "site", "www.youtube.com")
@@ -65,15 +79,40 @@ class ActionsTests(unittest.TestCase):
 
     def test_reject_malformed_links_paths_and_executables(self):
         for suffix in [
-            "https://127.0.0.1", "https://[::1]/", "https://local", "https://host.internal/",
-            "192.168.0.1", "localhost.lan", "https://foo.123/", "http://www.python.org",
-            "http://user:password@local", "javascript:example()", "https://evil.zip",
-            "https://site.com/path", "https://site.com:9000", "https://site.com/?q=abc",
-            "https://site.com./", "https://evil%2fsite.com", "https://site.com#hash",
-            "https://host.localtest.me", "https://127.0.0.1.nip.io", "https://xn--h-bga.com",
-            "file:///etc", r"C:\Temp\test.bat", r"\\unc\public\file.txt", "foo.ps1", "foo.exe",
-            "x.bat", "y.msi", "桌面上的工具.exe", "桌面上的报告.pdf.lnk", "桌面上的工具.cmd.pdf",
-            "桌面上的工作簿.xlsm", "桌面上的../报告.pdf", "桌面上的文件夹", "桌面上的伪装.url",
+            "https://127.0.0.1",
+            "https://[::1]/",
+            "https://local",
+            "https://host.internal/",
+            "192.168.0.1",
+            "localhost.lan",
+            "https://foo.123/",
+            "http://www.python.org",
+            "http://user:password@local",
+            "javascript:example()",
+            "https://evil.zip",
+            "https://site.com/path",
+            "https://site.com:9000",
+            "https://site.com/?q=abc",
+            "https://site.com./",
+            "https://evil%2fsite.com",
+            "https://site.com#hash",
+            "https://host.localtest.me",
+            "https://127.0.0.1.nip.io",
+            "https://xn--h-bga.com",
+            "file:///etc",
+            r"C:\Temp\test.bat",
+            r"\\unc\public\file.txt",
+            "foo.ps1",
+            "foo.exe",
+            "x.bat",
+            "y.msi",
+            "桌面上的工具.exe",
+            "桌面上的报告.pdf.lnk",
+            "桌面上的工具.cmd.pdf",
+            "桌面上的工作簿.xlsm",
+            "桌面上的../报告.pdf",
+            "桌面上的文件夹",
+            "桌面上的伪装.url",
         ]:
             with self.subTest(suffix=suffix):
                 self.plan("打开" + suffix, "blocked")
@@ -91,13 +130,29 @@ class ActionsTests(unittest.TestCase):
         self.assertFalse(self.private.exists())
 
     def test_sensitive_compound_and_targeted_asks_are_not_shortcuts(self):
-        for text in ["打开我的微信然后发送消息", "打开微信，转账100元", "点击确认付款",
-                     "打开合同并签字", "打开桌面上的支付说明.pdf", "打开密码管理器",
-                     "打开桌面我的个人信息.pdf", "打开桌面的账单.xlsx",
-                     "打开个人资料", "请打开我的微信再帮我转发给别人", "打开抖音然后搜索关键词",
-                     "打开系统设置并关闭防火墙", "点击文件传输助手", "打开桌面上的计划.pdf并删除",
-                     "切换到微信取消", "打开下载文件夹里的报告.pdf", "打开微信里的年会这个Word文档",
-                     "打开未知软件", "打开浏览器然后登录账号", "点击这里并点击那里", "打开我的微信。算了"]:
+        for text in [
+            "打开我的微信然后发送消息",
+            "打开微信，转账100元",
+            "点击确认付款",
+            "打开合同并签字",
+            "打开桌面上的支付说明.pdf",
+            "打开密码管理器",
+            "打开桌面我的个人信息.pdf",
+            "打开桌面的账单.xlsx",
+            "打开个人资料",
+            "请打开我的微信再帮我转发给别人",
+            "打开抖音然后搜索关键词",
+            "打开系统设置并关闭防火墙",
+            "点击文件传输助手",
+            "打开桌面上的计划.pdf并删除",
+            "切换到微信取消",
+            "打开下载文件夹里的报告.pdf",
+            "打开微信里的年会这个Word文档",
+            "打开未知软件",
+            "打开浏览器然后登录账号",
+            "点击这里并点击那里",
+            "打开我的微信。算了",
+        ]:
             self.assertIsNone(self.engine.plan(text), text)
 
     def test_remember_only_successful_typed_targets(self):
@@ -120,6 +175,51 @@ class ActionsTests(unittest.TestCase):
         self.engine = a.Actions(self.private)
         self.plan("打开浏览器", "app", "浏览器")
         self.plan("打开上次的网站", "blocked")
+
+    def test_local_website_alias_index_and_selective_forget(self):
+        with patch.object(a, "_public_dns"), patch.object(os, "startfile", create=True):
+            self.engine.execute(
+                self.plan("打开www.example.com", "site"), self.cancelled, site_alias="示范站点"
+            )
+        file = self.private / "shortcuts.json"
+        stored = file.read_text(encoding="utf-8")
+        self.assertNotIn("示范站点", stored)
+        self.assertNotIn("打开", stored)
+        self.engine = a.Actions(self.private)
+        self.plan("打开示范站点官网", "site", "www.example.com")
+        self.engine.set_enabled(False)
+        self.assertIsNone(self.engine.plan("打开示范站点"))
+        with patch.object(a, "_launch"):
+            self.engine.execute(self.plan("打开微信", "app"), self.cancelled)
+        self.assertEqual(file.read_text(encoding="utf-8"), stored)
+        self.engine.set_enabled(True)
+        alias = next(e for e in self.engine.entries() if e[0] == "alias")
+        self.engine.forget(*alias)
+        self.assertIsNone(self.engine.plan("打开示范站点"))
+        self.plan("打开上次的网站", "site", "www.example.com")
+        self.engine.forget("site", "www.example.com")
+        self.assertFalse(file.exists())
+
+    def test_application_recall_never_stores_an_utterance(self):
+        with patch.object(a, "_launch"):
+            self.engine.execute(self.plan("请帮我打开我的微信", "app"), self.cancelled)
+        self.plan("打开上次的应用", "app", "微信")
+        self.assertEqual(self.engine.entries(), [("app", "微信")])
+        self.engine.forget("app", "微信")
+        self.plan("打开上次的应用", "blocked")
+
+    def test_unicode_batch_without_clipboard(self):
+        with patch.object(a, "_send") as send:
+            a.type_text("中文🙂")
+            events = send.call_args.args[0]
+            self.assertEqual([e.payload.ki.dwFlags for e in events], [4, 6] * 4)
+            units = b"".join(e.payload.ki.wScan.to_bytes(2, "little") for e in events[::2])
+            self.assertEqual(units.decode("utf-16-le"), "中文🙂")
+            with self.assertRaises(ValueError):
+                a.type_text("two\nlines")
+            with self.assertRaises(ValueError):
+                a.press_key("win+r")
+            send.assert_called_once()
 
     def test_do_not_replay_forged_targets(self):
         self.private.mkdir()
@@ -144,7 +244,10 @@ class ActionsTests(unittest.TestCase):
         doc.touch()
         (self.root / "计划.pdf").touch()
         (self.root / "计划.png").touch()
-        with patch.object(a, "_folder", return_value=self.root), patch.object(os, "startfile", create=True) as start:
+        with (
+            patch.object(a, "_folder", return_value=self.root),
+            patch.object(os, "startfile", create=True) as start,
+        ):
             for text in ("打开我桌面上的计划这个Word文档", "打开我的计划这个 Word 文档", "打开我的计划.docx"):
                 self.engine.execute(self.plan(text, "document"), self.cancelled)
             self.assertEqual(start.call_args_list, [call(str(doc))] * 3)
@@ -183,7 +286,9 @@ class ActionsTests(unittest.TestCase):
         with patch.object(a, "_press") as press:
             for s in ("下一个标签页", "上一个标签页", "向下翻一页", "向上翻一页"):
                 self.engine.execute(self.plan(s, "key"), self.cancelled)
-            self.assertEqual(press.call_args_list, [call((17, 9)), call((17, 16, 9)), call((34,)), call((33,))])
+            self.assertEqual(
+                press.call_args_list, [call((17, 9)), call((17, 16, 9)), call((34,)), call((33,))]
+            )
         for s in ("下滑视频", "向下滚动", "下一个视频"):
             self.plan(s, "scroll", "-360")
         self.plan("向上滚一点", "scroll", "120")
@@ -198,8 +303,12 @@ class ActionsTests(unittest.TestCase):
         self.plan("刷十条视频", "scroll", "-360", 10)
 
     def test_video_count_and_cancel(self):
-        with patch.object(a, "_foreground", return_value=13), patch.object(a, "cursor_position", return_value=(1, 2)), \
-                patch.object(self.cancelled, "wait", return_value=False), patch.object(a, "scroll_at") as scroll:
+        with (
+            patch.object(a, "_foreground", return_value=13),
+            patch.object(a, "cursor_position", return_value=(1, 2)),
+            patch.object(self.cancelled, "wait", return_value=False),
+            patch.object(a, "scroll_at") as scroll,
+        ):
             p = self.plan("向下刷10个视频", "scroll", "-360", 10)
             self.engine.execute(p, self.cancelled)
             self.assertEqual(scroll.call_args_list, [call(1, 2, -360)] * 10)
@@ -212,8 +321,12 @@ class ActionsTests(unittest.TestCase):
             scroll.assert_called_once()
 
     def test_do_not_follow_window_change(self):
-        with patch.object(a, "_foreground", side_effect=[1, 1, 2]), patch.object(a, "cursor_position", return_value=(1, 2)), \
-                patch.object(self.cancelled, "wait", return_value=False), patch.object(a, "scroll_at") as scroll:
+        with (
+            patch.object(a, "_foreground", side_effect=[1, 1, 2]),
+            patch.object(a, "cursor_position", return_value=(1, 2)),
+            patch.object(self.cancelled, "wait", return_value=False),
+            patch.object(a, "scroll_at") as scroll,
+        ):
             self.engine.execute(self.plan("向下刷五个视频", "scroll", count=5), self.cancelled)
             scroll.assert_called_once()
             self.assertFalse(self.private.exists())
@@ -222,9 +335,13 @@ class ActionsTests(unittest.TestCase):
         app = self.root / "Tencent" / "Weixin" / "Weixin.exe"
         app.parent.mkdir(parents=True)
         app.touch()
-        with patch.object(a, "_windows"), patch.object(a, "_folder", return_value=self.root), \
-                patch.object(a, "_registered", return_value=()), patch.object(a, "_activate", return_value=True) as activate, \
-                patch.object(os, "startfile", create=True) as launch:
+        with (
+            patch.object(a, "_windows"),
+            patch.object(a, "_folder", return_value=self.root),
+            patch.object(a, "_registered", return_value=()),
+            patch.object(a, "_activate", return_value=True) as activate,
+            patch.object(os, "startfile", create=True) as launch,
+        ):
             a._launch("微信")
             activate.assert_called_once_with(app.resolve())
             launch.assert_not_called()
@@ -239,15 +356,21 @@ class ActionsTests(unittest.TestCase):
         outside.touch()
         wrong = folder / "Different.exe"
         wrong.touch()
-        with patch.object(a, "_windows"), patch.object(a, "_folder", return_value=folder), \
-                patch.object(a, "_registered", return_value=(outside, wrong)):
+        with (
+            patch.object(a, "_windows"),
+            patch.object(a, "_folder", return_value=folder),
+            patch.object(a, "_registered", return_value=(outside, wrong)),
+        ):
             with self.assertRaises(ValueError):
                 a._application("微信")
         custom = folder / "custom" / "Weixin.exe"
         custom.parent.mkdir()
         custom.touch()
-        with patch.object(a, "_windows"), patch.object(a, "_folder", return_value=folder), \
-                patch.object(a, "_registered", return_value=(custom,)):
+        with (
+            patch.object(a, "_windows"),
+            patch.object(a, "_folder", return_value=folder),
+            patch.object(a, "_registered", return_value=(custom,)),
+        ):
             self.assertEqual(a._application("微信"), custom.resolve())
 
     @unittest.skipUnless(os.name == "nt", "Win32 only")
@@ -272,8 +395,10 @@ class ActionsTests(unittest.TestCase):
             self.assertEqual(wheel.payload.mi.dwFlags, 0x800)
             self.assertEqual(ctypes.c_int32(wheel.payload.mi.mouseData).value, -360)
             a._press((17, 16, 9))
-            self.assertEqual([(e.payload.ki.wVk, e.payload.ki.dwFlags) for e in send.call_args.args[0]],
-                             [(17, 0), (16, 0), (9, 0), (9, 2), (16, 2), (17, 2)])
+            self.assertEqual(
+                [(e.payload.ki.wVk, e.payload.ki.dwFlags) for e in send.call_args.args[0]],
+                [(17, 0), (16, 0), (9, 0), (9, 2), (16, 2), (17, 2)],
+            )
 
 
 if __name__ == "__main__":

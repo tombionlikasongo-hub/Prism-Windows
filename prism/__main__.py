@@ -14,6 +14,9 @@ def _self_test():
 
     import numpy as np
     import sounddevice as sd
+    import serial
+    from threading import Event
+    from prism.agent import Runner
 
     from prism.actions import Actions
     from prism.controller import packaged_models
@@ -30,6 +33,15 @@ def _self_test():
     with tempfile.TemporaryDirectory() as folder:
         plan = Actions(Path(folder)).plan("打开抖音")
         check(plan and plan.target == "www.douyin.com", "navigation")
+        runner = Runner(
+            Actions(Path(folder)),
+            capture=lambda: None,
+            status=lambda _: None,
+            authorize=lambda *_: True,
+            cancelled=Event(),
+        )
+        check("2 步" in runner.run("打开记事本，然后打开抖音", dry_run=True), "dry run")
+        check(serial.VERSION == "3.5", "Core serial")
     if os.name == "nt":
         sample = os.urandom(64)
         sealed = protect(sample)

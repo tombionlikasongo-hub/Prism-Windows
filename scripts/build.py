@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -68,6 +69,8 @@ def notices() -> None:
                 and wheel.metadata.get("License") == "Apache-2.0"
             ):
                 copy(ROOT / "LICENSES/Apache-2.0.txt", folder / "Apache-2.0.txt")
+            elif name == "pyserial":
+                copy(ROOT / "LICENSES/pyserial.txt", folder / "pyserial.txt")
             else:
                 raise FileNotFoundError(f"No license for {pin}")
 
@@ -120,6 +123,30 @@ def freeze() -> None:
         cwd=ROOT,
         check=True,
     )
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--clean",
+            "--noconfirm",
+            "--noupx",
+            "--onefile",
+            "--console",
+            "--name",
+            "Prism-MCP",
+            "--icon",
+            "assets/prism.ico",
+            "--exclude-module",
+            "numpy",
+            "--exclude-module",
+            "PIL",
+            "run_mcp.py",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    copy(ROOT / "dist/Prism-MCP.exe", APP / "Prism-MCP.exe")
     # Some versions of the sounddevice hook collect every bundled ABI.
     for path in RUNTIME.rglob("*portaudio*"):
         if (
@@ -187,6 +214,18 @@ def main() -> None:
     subprocess.run(
         [APP / "Prism.exe", "--self-test"], cwd=APP, env=env, timeout=90, check=True
     )
+    result = subprocess.run(
+        [APP / "Prism-MCP.exe"],
+        input=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+        cwd=APP,
+        env=env,
+        timeout=50,
+        check=True,
+        capture_output=True,
+    )
+    if len(json.loads(result.stdout)["result"]["tools"]) != 9:
+        raise RuntimeError("MCP tools unavailable")
+    print("Packaged GUI and MCP smoke tests passed.")
     archive()
 
 
