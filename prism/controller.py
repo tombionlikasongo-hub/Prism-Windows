@@ -199,6 +199,8 @@ class Controller:
                     if kind == "command":
                         if not self.ui.confirm and self.ui.page != "settings":
                             self.submit(value)
+                        elif not self.ui.confirm:
+                            self.post("error","请先收起设置，再说一遍指令。")
                     else:
                         if kind == "partial" and value and not restricted(value):
                             self.draft = (value, time.monotonic(), self.actions.plan(value))

@@ -14,6 +14,6 @@ The application uses selected ONNX exports and token files distributed by [sherp
 
 ## Runtime
 
-The release includes CPython, Tcl/Tk, Python wheels declared in [requirements.txt](requirements.txt), [PortAudio](LICENSES/PortAudio.txt) and [ONNX Runtime](LICENSES/ONNX-Runtime.txt). The build collects interpreter, toolkit and package license files under LICENSES. The executable uses the [PyInstaller bootloader with the distribution exception](https://pyinstaller.org/en/stable/license.html).
+The release includes CPython, [Tcl](https://github.com/tcltk/tcl/blob/core-8-6-15/license.terms) and [Tk](https://github.com/tcltk/tk/blob/core-8-6-15/license.terms), Python wheels declared in [requirements.txt](requirements.txt), [PortAudio](LICENSES/PortAudio.txt) and [ONNX Runtime](LICENSES/ONNX-Runtime.txt). The build collects interpreter, toolkit and package license files under LICENSES. The executable uses the [PyInstaller bootloader with the distribution exception](https://pyinstaller.org/en/stable/license.html).
 
 The optional DeepSeek integration calls an external service using a credential supplied by the person running Prism. No model from that service is redistributed.

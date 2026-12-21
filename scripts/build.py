@@ -35,8 +35,10 @@ def notices() -> None:
     copy(base / "LICENSE.txt", dest / "Python.txt")
     for library in ("tcl", "tk"):
         terms = sorted((base / "tcl").glob(f"{library}[0-9]*/license.terms"))
-        if not terms:
-            raise FileNotFoundError(f"Missing {library} license under {base / 'tcl'}")
+        # The official Windows tool cache may omit Tcl/Tk license.terms.
+        # Versioned copies from the upstream 8.6.15 sources are included.
+        if not terms and not (dest / f"{library}-8.6.15.txt").is_file():
+            raise FileNotFoundError(f"Missing {library} notice")
         for path in terms:
             copy(path, dest / (path.parent.name + ".txt"))
 

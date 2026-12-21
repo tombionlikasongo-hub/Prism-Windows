@@ -322,6 +322,8 @@ class PrismUI:
         self.focused = None
         if kind:
             self.action(kind, True if kind in ("wake", "vision") else None)
+            if kind == "wake" and self.state["wake"]:
+                self._show("mini", focus=False)
         self._request()
 
     def _switch(self, name):
