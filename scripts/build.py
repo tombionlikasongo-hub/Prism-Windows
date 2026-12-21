@@ -107,6 +107,14 @@ def freeze() -> None:
             *binaries,
             "--add-data",
             "assets/keywords.txt:assets",
+            "--add-data",
+            "assets/prism.png:assets",
+            "--add-data",
+            "assets/glyph.png:assets",
+            "--add-data",
+            "assets/facet-*.png:assets",
+            "--add-data",
+            "assets/lens.png:assets",
             "run_prism.py",
         ],
         cwd=ROOT,
@@ -123,6 +131,10 @@ def freeze() -> None:
     for rel in [
         PORTAUDIO,
         Path("assets/keywords.txt"),
+        Path("assets/prism.png"),
+        Path("assets/glyph.png"),
+        Path("assets/lens.png"),
+        *(Path(f"assets/facet-{i}.png") for i in range(3)),
         *(SHERPA / p.name for p in dlls + extensions),
     ]:
         if not (RUNTIME / rel).is_file():

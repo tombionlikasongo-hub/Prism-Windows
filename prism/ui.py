@@ -15,6 +15,8 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
+from .brand import ASSETS, Flight, artwork, orbit
+
 BG = "#08162c"
 FIELD = "#122943"
 INK = "#eef7ff"
@@ -61,9 +63,12 @@ def _position(center, top, size, area):
     return round(_clamp(center - w / 2, x, right - w)), round(_clamp(top, y, bottom - h))
 
 
-def _badge(scale, t=0.0, hover=0.0, mode="idle", level=0.0, awake=False, mark=False):
+def _badge(scale, t=0.0, hover=0.0, mode="idle", level=0.0, awake=False, mark=False, phase=None):
     """Draw the three moving facets and their light using oversampled pixels."""
-    w, h = (32, 32) if mark else (100, 38)
+    if mark:
+        side = round(30*scale)
+        return artwork("glyph").resize((side,side),Image.Resampling.LANCZOS)
+    w, h = 100, 38
     k = scale * 3
     img = Image.new("RGBA", (round(w * k), round(h * k)))
     draw = ImageDraw.Draw(img)
@@ -72,15 +77,15 @@ def _badge(scale, t=0.0, hover=0.0, mode="idle", level=0.0, awake=False, mark=Fa
         return tuple(round(p * k) for p in (x-r, y-s, x+r, y+s))
 
     cx, cy = w / 2, h / 2
-    if not mark:
-        half = 44 if mode == "listening" else 31 + 4 * hover
-        draw.rounded_rectangle(box(cx, cy, half, 16), 16*k, fill=BG)
-        # Keep light within the capsule. Windows transparency is color keyed.
-        light = 0.24 + hover * 0.7 if mode != "listening" else 0.55 + level * 0.45
-        for i in range(12):
-            q = (1 - i / 12) ** 3 * light
-            color = (8, round(22 + 96*q), round(44 + 157*q), 255)
-            draw.rounded_rectangle(box(cx, cy, half-i, 16-i), (16-i)*k, fill=color)
+    half = 44 if mode == "listening" else 22 + 7*hover
+    height = 16 if mode == "listening" else 13 - 3*hover
+    draw.rounded_rectangle(box(cx, cy, half, height), height*k, fill=BG)
+    light = 0.16 + hover * 0.82 if mode != "listening" else 0.55 + level * 0.45
+    for step in range(round(9*k)):
+        i = step / k
+        q = (1 - i / 10) ** 3 * light
+        color = (8, round(22 + 105*q), round(44 + 180*q), 255)
+        draw.rounded_rectangle(box(cx, cy, half-i, height-i), (height-i)*k, fill=color)
     if mode == "listening":
         for j in range(-6, 7):
             a = (0.55 + 0.45 * math.sin(11*t + 1.8*j)) * (1 - abs(j)*0.075)
@@ -88,27 +93,9 @@ def _badge(scale, t=0.0, hover=0.0, mode="idle", level=0.0, awake=False, mark=Fa
             color = (round(128 - 12*abs(j)), round(235 - 11*abs(j)), 255)
             draw.rounded_rectangle(box(cx + j*4.7, cy, 1.45, height), 1.45*k, fill=color)
     elif mode == "busy":
-        draw.ellipse(box(cx, cy, 9, 9), outline="#194575", width=round(2.3*k))
-        for angle, color in ((0, CYAN), (180, "#4485ff")):
-            a = angle + t * 245
-            draw.arc(box(cx, cy, 9, 9), a, a + 112, fill=color, width=round(2.3*k))
+        orbit(img, k, 0.20, 3.2*t, False)
     else:
-        # Three tapered blades turn around a negative-space triangular core.
-        radius = 1.22 if mark else 1.0
-        for i, (face, edge) in enumerate((
-                ("#49deff", "#bcfbff"), ("#2772ff", "#548aff"), ("#579fff", "#89d8ff"))):
-            angle = i * math.tau / 3 + hover * math.sin(2*t) * 0.26
-            c, s = math.cos(angle), math.sin(angle)
-
-            def vertex(x, y):
-                x *= radius
-                y = (y - 3.0 * hover) * radius
-                return round(k*(cx + x*c - y*s)), round(k*(cy + x*s + y*c))
-
-            draw.polygon([vertex(*v) for v in ((0,-11), (8.7,4.5), (3.4,1.4), (-2.2,-6.8))], fill=face)
-            draw.polygon([vertex(*v) for v in ((0,-11), (8.7,4.5), (1.3,-5.2))], fill=edge)
-        if awake and not mark:
-            draw.ellipse(box(cx + 20, cy, 2.1, 2.1), fill=MINT)
+        orbit(img, k, hover, phase if phase is not None else 1.53*t*hover, awake)
     return img.resize((round(w*scale), round(h*scale)), Image.Resampling.LANCZOS)
 
 
@@ -126,6 +113,11 @@ class PrismUI:
         self.action = action
         root.withdraw()
         root.title("Prism")
+        self.flight = Flight()
+        self.phase = 0.0
+        if root.tk.call("tk", "windowingsystem") == "win32":
+            self.app_icon = tk.PhotoImage(master=root, file=str(ASSETS/"prism.png"))
+            root.iconphoto(True, self.app_icon)
         root.configure(bg=KEY)
         root.overrideredirect(True)
         root.attributes("-topmost", True)
@@ -166,7 +158,7 @@ class PrismUI:
         self._scheduled = self._expiry = None
         self._size = self._target()
         self._origin = self._size
-        self._begin = self._last = 0.0
+        self._begin = 0.0
         self._box = None
         self._brand = ImageTk.PhotoImage(_badge(self.scale, mark=True), master=root)
         self.canvas.bind("<Motion>", self._motion)
@@ -488,7 +480,7 @@ class PrismUI:
         self._pill(x+(23 if on else 3), y-8, 16, 16, 8, INK if enabled else "#8195ad")
 
     def _spectrum(self, x, y, mode="idle"):
-        image = _badge(self.scale, time.monotonic(), self.hover, mode, self.level, self.state["wake"])
+        image = _badge(self.scale, time.monotonic(), self.hover, mode, self.level, self.state["wake"], phase=self.phase)
         self._face = ImageTk.PhotoImage(image, master=self.root)
         self.canvas.create_image(self._px(x), self._px(y), image=self._face)
 
@@ -673,8 +665,7 @@ class PrismUI:
         self.canvas.delete("all")
         self.controls.clear()
         hover = 1.0 if self.over == "badge" else 0.0
-        self.hover += (hover-self.hover) * min(1, 22*(now-self._last))
-        self._last = now
+        self.hover, self.phase = self.flight.sample(now, bool(hover))
         if p < 1:
             self._pill(0, 0, w, h, 20, BG)
             self.canvas.create_image(self._px(w/2), self._px(min(h/2, 28)), image=self._brand)
@@ -700,6 +691,6 @@ class PrismUI:
         if p < 1:
             self._request(15)
         elif self.page == "mini" and (hover or self.hover > 0.005 or self.state["busy"]):
-            self._request(30)
+            self._request(17)
         elif self.state["listening"] and self.page != "settings":
             self._request(30)
